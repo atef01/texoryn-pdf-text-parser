@@ -4,3 +4,6 @@
 *.jsonl
 *.txt
 .DS_Store
+
+/pdfium/
+/tessdata_best/
