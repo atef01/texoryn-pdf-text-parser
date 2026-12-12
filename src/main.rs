@@ -11,13 +11,31 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::fs::{DirBuilder, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
 
 static OUTPUT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
 static TEMP_DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_OCR_TIMEOUT_SECS: u64 = 120;
+const TESSERACT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_TESSERACT_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TESSERACT_STDERR_BYTES: usize = 1024 * 1024;
+const STDERR_DIAGNOSTIC_BYTES: usize = 4096;
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const PROCESS_REAP_GRACE: Duration = Duration::from_secs(2);
 
 struct InvocationTempDir {
     path: PathBuf,
@@ -123,19 +141,430 @@ impl Drop for TempImage {
     }
 }
 
-fn run_with_image_cleanup<T>(
+fn run_with_image_cleanup<T, E: std::fmt::Display>(
     image: TempImage,
-    run: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
+    run: impl FnOnce() -> Result<T, E>,
+) -> Result<T, String> {
     let result = run();
     let cleanup = image.cleanup();
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
-        (Err(run_error), Ok(())) => Err(run_error),
-        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-        (Err(run_error), Err(cleanup_error)) => Err(io::Error::other(format!(
+        (Err(run_error), Ok(())) => Err(run_error.to_string()),
+        (Ok(_), Err(cleanup_error)) => Err(format!("failed to remove OCR image: {cleanup_error}")),
+        (Err(run_error), Err(cleanup_error)) => Err(format!(
             "{run_error}; also failed to remove OCR image: {cleanup_error}"
-        ))),
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl std::fmt::Display for OutputStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        })
+    }
+}
+
+#[derive(Debug)]
+enum ProcessFailure {
+    ExecutableNotFound,
+    Spawn(io::Error),
+    Timeout(Duration),
+    OutputLimit(OutputStream, usize),
+    Monitoring(String),
+    Termination(String),
+}
+
+impl std::fmt::Display for ProcessFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExecutableNotFound => formatter.write_str("Tesseract executable was not found"),
+            Self::Spawn(error) => write!(formatter, "could not spawn Tesseract: {error}"),
+            Self::Timeout(timeout) => {
+                write!(
+                    formatter,
+                    "process timed out after {} seconds",
+                    timeout.as_secs_f64()
+                )
+            }
+            Self::OutputLimit(stream, limit) => {
+                write!(formatter, "{stream} exceeded its {limit}-byte output limit")
+            }
+            Self::Monitoring(message) => write!(formatter, "process monitoring failed: {message}"),
+            Self::Termination(message) => {
+                write!(formatter, "child termination or reaping failed: {message}")
+            }
+        }
+    }
+}
+
+impl Error for ProcessFailure {}
+
+#[derive(Debug)]
+struct ProcessOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+enum ReaderEvent {
+    LimitExceeded(OutputStream, usize),
+    Finished(OutputStream, io::Result<Vec<u8>>),
+}
+
+#[derive(Default)]
+struct CapturedStreams {
+    stdout: Option<Vec<u8>>,
+    stderr: Option<Vec<u8>>,
+    stdout_finished: bool,
+    stderr_finished: bool,
+    failure: Option<ProcessFailure>,
+}
+
+impl CapturedStreams {
+    fn is_finished(&self) -> bool {
+        self.stdout_finished && self.stderr_finished
+    }
+
+    fn record(&mut self, event: ReaderEvent) {
+        match event {
+            ReaderEvent::LimitExceeded(stream, limit) => {
+                if self.failure.is_none() {
+                    self.failure = Some(ProcessFailure::OutputLimit(stream, limit));
+                }
+            }
+            ReaderEvent::Finished(stream, result) => {
+                let (finished, destination) = match stream {
+                    OutputStream::Stdout => (&mut self.stdout_finished, &mut self.stdout),
+                    OutputStream::Stderr => (&mut self.stderr_finished, &mut self.stderr),
+                };
+                *finished = true;
+                match result {
+                    Ok(bytes) => *destination = Some(bytes),
+                    Err(error) => {
+                        if self.failure.is_none() {
+                            self.failure = Some(ProcessFailure::Monitoring(format!(
+                                "failed while reading {stream}: {error}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn spawn_capture_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    stream: OutputStream,
+    limit: usize,
+    sender: Sender<ReaderEvent>,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name(format!("tesseract-{stream}-reader"))
+        .spawn(move || {
+            let result = capture_stream(&mut reader, stream, limit, &sender);
+            let _ = sender.send(ReaderEvent::Finished(stream, result));
+        })
+}
+
+fn capture_stream<R: Read>(
+    reader: &mut R,
+    stream: OutputStream,
+    limit: usize,
+    sender: &Sender<ReaderEvent>,
+) -> io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    captured
+        .try_reserve_exact(limit)
+        .map_err(|error| io::Error::other(format!("cannot allocate bounded {stream}: {error}")))?;
+    let mut exceeded = false;
+    let mut buffer = [0; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(captured),
+            Ok(read) => {
+                let remaining = limit.saturating_sub(captured.len());
+                let kept = read.min(remaining);
+                captured.extend_from_slice(&buffer[..kept]);
+                if kept < read && !exceeded {
+                    exceeded = true;
+                    let _ = sender.send(ReaderEvent::LimitExceeded(stream, limit));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn terminate_child(child: &mut Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let process_group = i32::try_from(child.id()).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid child PID: {error}"),
+            )
+        })?;
+        let result = unsafe { kill(-process_group, 9) };
+        if result == 0 {
+            return Ok(());
+        }
+        let group_error = io::Error::last_os_error();
+        return match child.kill() {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(error) => Err(io::Error::other(format!(
+                "process-group termination failed ({group_error}); direct-child termination failed ({error})"
+            ))),
+        };
+    }
+    #[cfg(not(unix))]
+    {
+        match child.kill() {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn terminate_and_reap(child: &mut Child) -> Result<(), String> {
+    let termination_error = terminate_child(child).err();
+    let deadline = Instant::now() + PROCESS_REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return match termination_error {
+                    Some(error) => Err(error.to_string()),
+                    None => Ok(()),
+                };
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(PROCESS_POLL_INTERVAL),
+            Ok(None) => return Err("child did not exit after termination".to_string()),
+            Err(error) => {
+                return Err(format!("could not wait for terminated child: {error}"));
+            }
+        }
+    }
+}
+
+fn finish_readers_after_stop(receiver: &Receiver<ReaderEvent>, streams: &mut CapturedStreams) {
+    let deadline = Instant::now() + PROCESS_REAP_GRACE;
+    while !streams.is_finished() && Instant::now() < deadline {
+        match receiver.recv_timeout(PROCESS_POLL_INTERVAL) {
+            Ok(event) => streams.record(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn join_reader(handle: JoinHandle<()>, finished: bool) -> Result<(), String> {
+    if !finished {
+        drop(handle);
+        return Err("output reader did not stop after child termination".to_string());
+    }
+    handle
+        .join()
+        .map_err(|_| "output reader thread panicked".to_string())
+}
+
+fn run_bounded(
+    mut command: Command,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<ProcessOutput, ProcessFailure> {
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        ProcessFailure::Monitoring("configured timeout exceeds the platform range".to_string())
+    })?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ProcessFailure::ExecutableNotFound
+        } else {
+            ProcessFailure::Spawn(error)
+        }
+    })?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let termination = terminate_and_reap(&mut child);
+            return Err(ProcessFailure::Monitoring(format!(
+                "stdout pipe unavailable{}",
+                termination
+                    .err()
+                    .map(|error| format!("; {error}"))
+                    .unwrap_or_default()
+            )));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            let termination = terminate_and_reap(&mut child);
+            return Err(ProcessFailure::Monitoring(format!(
+                "stderr pipe unavailable{}",
+                termination
+                    .err()
+                    .map(|error| format!("; {error}"))
+                    .unwrap_or_default()
+            )));
+        }
+    };
+
+    let (sender, receiver) = mpsc::channel();
+    let stdout_reader =
+        match spawn_capture_reader(stdout, OutputStream::Stdout, stdout_limit, sender.clone()) {
+            Ok(reader) => reader,
+            Err(error) => {
+                let termination = terminate_and_reap(&mut child);
+                return Err(ProcessFailure::Monitoring(format!(
+                    "could not start stdout reader: {error}{}",
+                    termination
+                        .err()
+                        .map(|error| format!("; {error}"))
+                        .unwrap_or_default()
+                )));
+            }
+        };
+    let stderr_reader =
+        match spawn_capture_reader(stderr, OutputStream::Stderr, stderr_limit, sender.clone()) {
+            Ok(reader) => reader,
+            Err(error) => {
+                let termination = terminate_and_reap(&mut child);
+                let mut streams = CapturedStreams::default();
+                drop(sender);
+                finish_readers_after_stop(&receiver, &mut streams);
+                let reader_cleanup = join_reader(stdout_reader, streams.stdout_finished);
+                return Err(ProcessFailure::Monitoring(format!(
+                    "could not start stderr reader: {error}{}{}",
+                    termination
+                        .err()
+                        .map(|error| format!("; {error}"))
+                        .unwrap_or_default(),
+                    reader_cleanup
+                        .err()
+                        .map(|error| format!("; {error}"))
+                        .unwrap_or_default()
+                )));
+            }
+        };
+    drop(sender);
+
+    let mut streams = CapturedStreams::default();
+    let mut status = None;
+    let mut failure = None;
+    loop {
+        loop {
+            match receiver.try_recv() {
+                Ok(event) => streams.record(event),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) if !streams.is_finished() => {
+                    failure = Some(ProcessFailure::Monitoring(
+                        "output reader channel closed unexpectedly".to_string(),
+                    ));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if failure.is_some() {
+            break;
+        }
+        if let Some(reader_failure) = streams.failure.take() {
+            failure = Some(reader_failure);
+            break;
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exit_status)) => status = Some(exit_status),
+                Ok(None) => {}
+                Err(error) => {
+                    failure = Some(ProcessFailure::Monitoring(format!(
+                        "could not poll Tesseract: {error}"
+                    )));
+                    break;
+                }
+            }
+        }
+        if status.is_some() && streams.is_finished() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            failure = Some(ProcessFailure::Timeout(timeout));
+            break;
+        }
+        thread::sleep(PROCESS_POLL_INTERVAL.min(deadline - now));
+    }
+
+    if let Some(failure) = failure {
+        let termination = terminate_and_reap(&mut child);
+        finish_readers_after_stop(&receiver, &mut streams);
+        let stdout_join = join_reader(stdout_reader, streams.stdout_finished);
+        let stderr_join = join_reader(stderr_reader, streams.stderr_finished);
+        let cleanup_error = termination
+            .err()
+            .or_else(|| stdout_join.err())
+            .or_else(|| stderr_join.err());
+        return match cleanup_error {
+            Some(error) => Err(ProcessFailure::Termination(format!("{failure}; {error}"))),
+            None => Err(failure),
+        };
+    }
+
+    let stdout_join = join_reader(stdout_reader, streams.stdout_finished);
+    let stderr_join = join_reader(stderr_reader, streams.stderr_finished);
+    if let Err(error) = stdout_join.and(stderr_join) {
+        return Err(ProcessFailure::Monitoring(error));
+    }
+    Ok(ProcessOutput {
+        status: status.ok_or_else(|| {
+            ProcessFailure::Monitoring("child exit status was not recorded".to_string())
+        })?,
+        stdout: streams.stdout.ok_or_else(|| {
+            ProcessFailure::Monitoring("stdout capture was not returned".to_string())
+        })?,
+        stderr: streams.stderr.ok_or_else(|| {
+            ProcessFailure::Monitoring("stderr capture was not returned".to_string())
+        })?,
+    })
+}
+
+fn status_description(status: ExitStatus) -> String {
+    status
+        .code()
+        .map(|code| format!("exit code {code}"))
+        .unwrap_or_else(|| "terminated by signal".to_string())
+}
+
+fn stderr_excerpt(stderr: &[u8]) -> String {
+    let length = stderr.len().min(STDERR_DIAGNOSTIC_BYTES);
+    let excerpt = String::from_utf8_lossy(&stderr[..length])
+        .trim()
+        .to_string();
+    if stderr.len() > length {
+        format!("{excerpt} [diagnostic excerpt truncated]")
+    } else if excerpt.is_empty() {
+        "no diagnostic output".to_string()
+    } else {
+        excerpt
     }
 }
 
@@ -192,6 +621,7 @@ struct Args {
     lang: OcrLanguage,
     ocr: OcrMode,
     dpi: u32,
+    ocr_timeout: Duration,
     tessdata: Option<PathBuf>,
     pdfium_dir: Option<PathBuf>,
     keep_cache: bool,
@@ -220,6 +650,7 @@ Options:\n\
   --lang ar|fr|en|auto   OCR language (default: auto)\n\
   --ocr auto|always|never OCR policy (default: auto)\n\
   --dpi N                OCR render DPI (default: 300)\n\
+  --ocr-timeout SECONDS  per-page Tesseract timeout (default: 120)\n\
   --tessdata DIR         Tesseract traineddata directory\n\
   --pdfium-dir DIR       directory containing PDFium\n\
   --cache DIR             page OCR cache (default: .texoryn-cache)\n\
@@ -539,6 +970,7 @@ fn parse_args_from(mut values: Vec<String>) -> Result<Args, Box<dyn Error>> {
     let mut lang = OcrLanguage::Auto;
     let mut ocr = OcrMode::Auto;
     let mut dpi = 300;
+    let mut ocr_timeout = Duration::from_secs(DEFAULT_OCR_TIMEOUT_SECS);
     let mut tessdata = None;
     let mut pdfium_dir = None;
     let mut keep_cache = false;
@@ -567,6 +999,18 @@ fn parse_args_from(mut values: Vec<String>) -> Result<Args, Box<dyn Error>> {
                 }
             }
             "--dpi" => dpi = next(&mut i)?.parse().map_err(|_| "invalid --dpi value")?,
+            "--ocr-timeout" => {
+                let seconds: u64 = next(&mut i)?
+                    .parse()
+                    .map_err(|_| "invalid --ocr-timeout value")?;
+                if seconds == 0 {
+                    return Err("--ocr-timeout must be greater than zero".into());
+                }
+                ocr_timeout = Duration::from_secs(seconds);
+                if Instant::now().checked_add(ocr_timeout).is_none() {
+                    return Err("--ocr-timeout is too large".into());
+                }
+            }
             "--tessdata" => tessdata = Some(PathBuf::from(next(&mut i)?)),
             "--pdfium-dir" => pdfium_dir = Some(PathBuf::from(next(&mut i)?)),
             "--cache" => cache_dir = PathBuf::from(next(&mut i)?),
@@ -589,6 +1033,7 @@ fn parse_args_from(mut values: Vec<String>) -> Result<Args, Box<dyn Error>> {
         lang,
         ocr,
         dpi,
+        ocr_timeout,
         tessdata,
         pdfium_dir,
         keep_cache,
@@ -635,17 +1080,38 @@ fn output_language(lang: OcrLanguage) -> &'static str {
 }
 
 fn check_tesseract(lang: OcrLanguage, tessdata: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    check_tesseract_with_timeout(lang, tessdata, TESSERACT_PREFLIGHT_TIMEOUT)
+}
+
+fn check_tesseract_with_timeout(
+    lang: OcrLanguage,
+    tessdata: Option<&Path>,
+    timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
     let mut cmd = Command::new("tesseract");
     cmd.arg("--list-langs");
     if let Some(dir) = tessdata {
         cmd.args([
             "--tessdata-dir",
-            dir.to_str().ok_or("invalid tessdata path")?,
+            dir.to_str().ok_or_else(|| {
+                "Tesseract preflight (--list-langs) failed: invalid tessdata path".to_string()
+            })?,
         ]);
     }
-    let output = cmd.output().map_err(|_| "tesseract is required for OCR")?;
+    let output = run_bounded(
+        cmd,
+        timeout,
+        MAX_TESSERACT_STDOUT_BYTES,
+        MAX_TESSERACT_STDERR_BYTES,
+    )
+    .map_err(|error| format!("Tesseract preflight (--list-langs) failed: {error}"))?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string().into());
+        return Err(format!(
+            "Tesseract preflight (--list-langs) failed with {}: {}",
+            status_description(output.status),
+            stderr_excerpt(&output.stderr)
+        )
+        .into());
     }
     let listed = String::from_utf8_lossy(&output.stdout);
     let missing = missing_tesseract_models(lang.tesseract_models(), &listed);
@@ -653,6 +1119,51 @@ fn check_tesseract(lang: OcrLanguage, tessdata: Option<&Path>) -> Result<(), Box
         return Err(missing_tesseract_models_error(&missing).into());
     }
     Ok(())
+}
+
+fn run_ocr_command(
+    source_pdf: &Path,
+    page_number: u32,
+    command: Command,
+    timeout: Duration,
+) -> Result<String, String> {
+    let output = run_bounded(
+        command,
+        timeout,
+        MAX_TESSERACT_STDOUT_BYTES,
+        MAX_TESSERACT_STDERR_BYTES,
+    )
+    .map_err(|error| {
+        format!(
+            "OCR failed for {} page {}: {}",
+            source_pdf.display(),
+            page_number,
+            error
+        )
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "OCR failed for {} page {}: Tesseract exited with {}: {}",
+            source_pdf.display(),
+            page_number,
+            status_description(output.status),
+            stderr_excerpt(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn ocr_page_error(
+    source_pdf: &Path,
+    page_number: u32,
+    operation: &str,
+    error: impl std::fmt::Display,
+) -> String {
+    format!(
+        "OCR failed for {} page {} during {operation}: {error}",
+        source_pdf.display(),
+        page_number
+    )
 }
 
 fn bind_pdfium(dir: Option<&Path>) -> Result<Pdfium, Box<dyn Error>> {
@@ -670,19 +1181,24 @@ fn bind_pdfium(dir: Option<&Path>) -> Result<Pdfium, Box<dyn Error>> {
 }
 
 fn ocr_page(
+    source_pdf: &Path,
     page: &PdfPage,
     page_number: u32,
     dpi: u32,
     lang: OcrLanguage,
+    timeout: Duration,
     tessdata: Option<&Path>,
     tmp: &Path,
 ) -> Result<(String, Option<f32>), Box<dyn Error>> {
     let width = (page.width().value * dpi as f32 / 72.0).round() as i32;
     let image = page
-        .render_with_config(&PdfRenderConfig::new().set_target_width(width))?
+        .render_with_config(&PdfRenderConfig::new().set_target_width(width))
+        .map_err(|error| ocr_page_error(source_pdf, page_number, "PDFium rendering", error))?
         .as_image();
     let image_file = TempImage::new(tmp.join(format!("page-{page_number}.png")));
-    image.save(image_file.path())?;
+    image
+        .save(image_file.path())
+        .map_err(|error| ocr_page_error(source_pdf, page_number, "PNG encoding", error))?;
     let mut cmd = Command::new("tesseract");
     cmd.arg(image_file.path()).arg("stdout").args([
         "-l",
@@ -695,17 +1211,20 @@ fn ocr_page(
     if let Some(dir) = tessdata {
         cmd.args([
             "--tessdata-dir",
-            dir.to_str().ok_or("invalid tessdata path")?,
+            dir.to_str().ok_or_else(|| {
+                ocr_page_error(
+                    source_pdf,
+                    page_number,
+                    "Tesseract configuration",
+                    "invalid tessdata path",
+                )
+            })?,
         ]);
     }
-    let output = run_with_image_cleanup(image_file, || cmd.output())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string().into());
-    }
-    Ok((
-        String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        None,
-    ))
+    let text = run_with_image_cleanup(image_file, || {
+        run_ocr_command(source_pdf, page_number, cmd, timeout)
+    })?;
+    Ok((text, None))
 }
 
 fn cache_path(cache: &Path, pdf_hash: &str, settings_hash: &str, page: u32) -> PathBuf {
@@ -757,10 +1276,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 (value.0, value.1, "ocr")
             } else {
                 let result = ocr_page(
+                    &args.pdf,
                     &page,
                     page_number,
                     args.dpi,
                     args.lang,
+                    args.ocr_timeout,
                     args.tessdata.as_deref(),
                     tmp.path(),
                 )?;
@@ -843,6 +1364,8 @@ mod tests {
     use std::{collections::HashSet, sync::Arc, thread};
 
     static PDFIUM_TEST_LOCK: Mutex<()> = Mutex::new(());
+    #[cfg(unix)]
+    static MOCK_PATH_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestDir(PathBuf);
 
@@ -921,6 +1444,297 @@ mod tests {
             }
         }
         Ok(count)
+    }
+
+    #[cfg(unix)]
+    fn create_mock_tesseract(dir: &Path, body: &str) -> Result<PathBuf, Box<dyn Error>> {
+        create_mock_executable(dir, "tesseract", body)
+    }
+
+    #[cfg(unix)]
+    fn create_mock_executable(
+        dir: &Path,
+        name: &str,
+        body: &str,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let executable = dir.join(name);
+        fs::write(&executable, format!("#!/bin/sh\n{body}\n"))?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        Ok(executable)
+    }
+
+    #[cfg(unix)]
+    struct PathOverride(Option<OsString>);
+
+    #[cfg(unix)]
+    impl PathOverride {
+        fn set(path: &Path) -> Self {
+            let original = env::var_os("PATH");
+            let mut value = OsString::from(path.as_os_str());
+            if let Some(old) = &original {
+                value.push(":");
+                value.push(old);
+            }
+            env::set_var("PATH", value);
+            Self(original)
+        }
+
+        fn set_only(path: &Path) -> Self {
+            let original = env::var_os("PATH");
+            env::set_var("PATH", path);
+            Self(original)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PathOverride {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                env::set_var("PATH", path);
+            } else {
+                env::remove_var("PATH");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn with_mock_tesseract_path<T>(dir: &Path, run: impl FnOnce() -> T) -> T {
+        let _lock = MOCK_PATH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _path = PathOverride::set(dir);
+        run()
+    }
+
+    #[cfg(unix)]
+    fn shell_command(executable: &Path) -> Command {
+        Command::new(executable)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_runner_captures_mock_tesseract_output() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let executable = create_mock_tesseract(&dir.0, "printf 'recognized text\\n'")?;
+        let command = shell_command(&executable);
+        let output = run_bounded(
+            command,
+            Duration::from_secs(2),
+            MAX_TESSERACT_STDOUT_BYTES,
+            MAX_TESSERACT_STDERR_BYTES,
+        )?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"recognized text\n");
+        assert!(output.stderr.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_uses_mock_on_path_and_accepts_all_requested_models() -> Result<(), Box<dyn Error>>
+    {
+        let dir = TestDir::new()?;
+        create_mock_tesseract(
+            dir.path(),
+            "if [ \"$1\" = \"--list-langs\" ]; then printf 'List of available languages (3):\\nara\\nfra\\neng\\n'; exit 0; fi\nexit 2",
+        )?;
+        with_mock_tesseract_path(dir.path(), || check_tesseract(OcrLanguage::Auto, None))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_reports_missing_executable_and_nonzero_exit() -> Result<(), Box<dyn Error>> {
+        let missing_dir = TestDir::new()?;
+        let _lock = MOCK_PATH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _path = PathOverride::set_only(missing_dir.path());
+        let missing = check_tesseract(OcrLanguage::Arabic, None)
+            .unwrap_err()
+            .to_string();
+        drop(_path);
+        drop(_lock);
+        assert!(missing.contains("preflight"));
+        assert!(missing.contains("not found"));
+
+        let failing_dir = TestDir::new()?;
+        create_mock_tesseract(
+            failing_dir.path(),
+            "echo 'preflight diagnostic' >&2\nexit 7",
+        )?;
+        let failure = with_mock_tesseract_path(failing_dir.path(), || {
+            check_tesseract(OcrLanguage::Arabic, None)
+                .unwrap_err()
+                .to_string()
+        });
+        assert!(failure.contains("exit code 7"));
+        assert!(failure.contains("preflight diagnostic"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_timeout_terminates_and_reaps_mock_process() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        create_mock_tesseract(dir.path(), "echo $$ > \"$PID_FILE\"\nexec sleep 30")?;
+        let pid_file = dir.path().join("mock.pid");
+        env::set_var("PID_FILE", &pid_file);
+        let result = with_mock_tesseract_path(dir.path(), || {
+            check_tesseract_with_timeout(OcrLanguage::Arabic, None, Duration::from_millis(150))
+        });
+        env::remove_var("PID_FILE");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("preflight"));
+        assert!(error.contains("timed out"));
+        let pid: i32 = fs::read_to_string(pid_file)?.trim().parse()?;
+        assert_eq!(unsafe { kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(3));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ocr_command_reports_success_nonzero_and_page_context() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let successful = create_mock_executable(
+            dir.path(),
+            "tesseract-success",
+            "printf 'recognized page\\n'",
+        )?;
+        let result = run_ocr_command(
+            Path::new("/tmp/source-document.pdf"),
+            4,
+            shell_command(&successful),
+            Duration::from_secs(2),
+        )?;
+        assert_eq!(result, "recognized page");
+
+        let failing = create_mock_executable(
+            dir.path(),
+            "tesseract-failure",
+            "echo 'mock OCR failure' >&2\nexit 3",
+        )?;
+        let error = run_ocr_command(
+            Path::new("/tmp/source-document.pdf"),
+            4,
+            shell_command(&failing),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(error.contains("/tmp/source-document.pdf"));
+        assert!(error.contains("page 4"));
+        assert!(error.contains("exit code 3"));
+        assert!(error.contains("mock OCR failure"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ocr_command_reports_timeout_with_source_and_page() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let executable = create_mock_tesseract(dir.path(), "exec sleep 30")?;
+        let error = run_ocr_command(
+            Path::new("/tmp/timeout-document.pdf"),
+            9,
+            shell_command(&executable),
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(error.contains("/tmp/timeout-document.pdf"));
+        assert!(error.contains("page 9"));
+        assert!(error.contains("timed out"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdout_and_stderr_limits_fail_explicitly() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let stdout =
+            create_mock_executable(dir.path(), "tesseract-stdout", "printf '0123456789abcdef'")?;
+        let output_error = run_bounded(
+            shell_command(&stdout),
+            Duration::from_secs(2),
+            8,
+            MAX_TESSERACT_STDERR_BYTES,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            output_error,
+            ProcessFailure::OutputLimit(OutputStream::Stdout, 8)
+        ));
+
+        let stderr = create_mock_executable(
+            dir.path(),
+            "tesseract-stderr",
+            "printf '0123456789abcdef' >&2",
+        )?;
+        let error = run_bounded(
+            shell_command(&stderr),
+            Duration::from_secs(2),
+            MAX_TESSERACT_STDOUT_BYTES,
+            8,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ProcessFailure::OutputLimit(OutputStream::Stderr, 8)
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_runner_drains_stdout_and_stderr_concurrently() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let executable = create_mock_tesseract(
+            dir.path(),
+            "(dd if=/dev/zero bs=65536 count=2 2>/dev/null | tr '\\000' x) &\n(dd if=/dev/zero bs=65536 count=2 2>/dev/null | tr '\\000' y >&2) &\nwait",
+        )?;
+        let output = run_bounded(
+            shell_command(&executable),
+            Duration::from_secs(3),
+            256 * 1024,
+            256 * 1024,
+        )?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 128 * 1024);
+        assert_eq!(output.stderr.len(), 128 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn ocr_timeout_cli_requires_positive_unsigned_seconds() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let defaults = parse_args_from(vec![pdf.to_string_lossy().to_string()])?;
+        assert_eq!(
+            defaults.ocr_timeout,
+            Duration::from_secs(DEFAULT_OCR_TIMEOUT_SECS)
+        );
+        assert!(usage().contains("--ocr-timeout SECONDS"));
+
+        let args = parse_args_from(vec![
+            pdf.to_string_lossy().to_string(),
+            "--ocr-timeout".to_string(),
+            "7".to_string(),
+        ])?;
+        assert_eq!(args.ocr_timeout, Duration::from_secs(7));
+
+        for value in ["0", "-1", "invalid"] {
+            let error = parse_args_from(vec![
+                pdf.to_string_lossy().to_string(),
+                "--ocr-timeout".to_string(),
+                value.to_string(),
+            ])
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("--ocr-timeout"));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1006,21 +1820,23 @@ mod tests {
     fn temp_image_is_removed_after_spawn_error_and_nonzero_result() -> Result<(), Box<dyn Error>> {
         let dir = TestDir::new()?;
         let image_path = dir.path().join("page-1.png");
-        let run_result = run_with_image_cleanup::<()>(TempImage::new(image_path.clone()), || {
-            fs::write(&image_path, b"temporary image")?;
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "injected Tesseract spawn error",
-            ))
-        });
+        let run_result =
+            run_with_image_cleanup::<(), io::Error>(TempImage::new(image_path.clone()), || {
+                fs::write(&image_path, b"temporary image")?;
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "injected Tesseract spawn error",
+                ))
+            });
         assert!(run_result.is_err());
         assert!(!image_path.exists());
 
         let image_path = dir.path().join("page-2.png");
-        let nonzero_result = run_with_image_cleanup(TempImage::new(image_path.clone()), || {
-            fs::write(&image_path, b"temporary image")?;
-            Ok(false)
-        })?;
+        let nonzero_result =
+            run_with_image_cleanup::<bool, io::Error>(TempImage::new(image_path.clone()), || {
+                fs::write(&image_path, b"temporary image")?;
+                Ok(false)
+            })?;
         assert!(!nonzero_result);
         assert!(!image_path.exists());
         Ok(())

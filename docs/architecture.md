@@ -8,17 +8,25 @@ The parser accepts a PDF path and command-line options. It uses PDFium to open t
 
 ## Execution flow
 
-1. Parse the first positional argument as the PDF path and validate the file, language option, positive DPI, and output destinations.
+1. Parse the first positional argument as the PDF path and validate the file, language option, positive DPI and OCR timeout, and output destinations.
 2. Read the PDF bytes to calculate a 64-bit FNV-1a hash for the page OCR cache.
 3. Create the configured cache directory and an exclusively created, uniquely named invocation directory below the operating system's temporary directory. On Unix it has mode `0700`; an ownership guard removes it on ordinary returns and errors.
 4. Bind PDFium: try the library in `--pdfium-dir` when supplied, then try the system library. Load the PDF and enumerate its pages.
 5. For each page, extract its text layer. `--ocr never` uses that layer; `--ocr always` selects OCR; `--ocr auto` selects OCR when the trimmed text layer is fewer than 20 UTF-8 bytes.
-6. When OCR is selected, check that Tesseract and the required language data are available. Read a matching cached OCR result if present; otherwise render the page, save a PNG inside the invocation directory, invoke Tesseract, and remove the image using an ownership guard on success or ordinary failure.
+6. When OCR is selected, run a bounded Tesseract preflight and check that the required language data are available. Read a matching cached OCR result if present; otherwise render the page, save a PNG inside the invocation directory, run Tesseract under a per-page deadline, and remove the image using an ownership guard on success or ordinary failure.
 7. Build a record containing source information, page metadata, language, extraction method, raw text, and normalized text.
 8. Remove the invocation directory, then fully stage JSONL and (if requested) TXT in unique sibling files. Flush and synchronize both staging files before publishing either. Rename JSONL first and TXT second.
 9. Unless `--keep-cache` was specified, attempt to remove the cache entries for this document.
 
 Errors returned by PDFium, page text extraction, OCR, serialization, or file operations stop the run. There is no per-page error record or fallback after a selected OCR operation fails.
+
+## Tesseract process supervision
+
+The parser launches Tesseract directly without a shell. `--ocr-timeout SECONDS` sets the positive, per-page OCR timeout; the initial default is 120 seconds and is configurable because no benchmark-derived default has been established. The `--list-langs` preflight has a separate fixed 10-second timeout. These deadlines bound each subprocess, not total document processing.
+
+The runner drains stdout and stderr concurrently with separate 16 MiB and 1 MiB capture limits. Reaching either limit terminates the operation and returns an error; OCR stdout is never silently truncated and accepted. Nonzero-exit diagnostics include a bounded stderr excerpt. Process spawn, monitoring, timeout, output-limit, and nonzero-exit errors are distinguished; OCR errors include the source PDF and 1-based page.
+
+On Unix the child is placed in a new process group, which is signaled on timeout or output-limit failure, then the direct child is waited for and reaped. This normally also stops descendants in that group, but descendants that deliberately detach may escape. On platforms without process-group termination only the direct child can be killed; a descendant retaining inherited output pipes may remain, and reader shutdown is bounded. The timeout default and output limits need validation against representative production documents and runtimes.
 
 The JSONL and TXT renames are independent: if JSONL publication succeeds but TXT publication fails, the JSONL file is new while the prior TXT file remains. The parser reports this partial publication explicitly; two filesystem renames cannot provide a cross-file atomic transaction.
 

@@ -44,7 +44,11 @@ The two final renames are not a cross-file transaction. JSONL is published first
 
 Before processing, output paths are resolved and checked so neither output aliases the input PDF and JSONL and text outputs do not alias each other. Canonical paths detect relative, `.`/`..`, and symbolic-link aliases. Existing-file identity checks detect hard links on Unix and Windows where the standard library exposes file identifiers. Case-only aliases between two nonexistent names on a case-insensitive filesystem, and aliases on some remote, virtual, or unusual filesystems, may not be reliably detected. Path validation is not protected against another process replacing paths or links after validation.
 
-PDFium, page text extraction, rendering, Tesseract, serialization, and filesystem errors stop the complete invocation. The parser does not emit per-page error records, impose a subprocess timeout, or implement a partial-result mode.
+PDFium, page text extraction, rendering, Tesseract, serialization, and filesystem errors stop the complete invocation. The parser does not emit per-page error records or implement a partial-result mode.
+
+Tesseract preflight is bounded to 10 seconds. Each individual OCR invocation is bounded by `--ocr-timeout SECONDS` (default 120 seconds); the initial value is configurable but has not been benchmark-derived. These timeouts do not cap total document-processing duration. OCR stdout capture is limited to 16 MiB and stderr to 1 MiB; exceeding either limit fails OCR rather than accepting truncated output. Nonzero-exit stderr diagnostics are limited to a 4 KiB excerpt. The limits should be measured against representative large-page and multilingual workloads.
+
+On Unix, timeout and output-limit handling signals the Tesseract process group and waits for the direct child to be reaped. This is best-effort process-tree cleanup: a descendant that creates a new session or otherwise detaches can survive. On platforms without process-group termination, only the direct child is terminated; a descendant retaining inherited output pipes can outlive the parser, although the parser bounds how long it waits for pipe readers.
 
 ## Security and resource management
 
@@ -53,7 +57,7 @@ PDFium, page text extraction, rendering, Tesseract, serialization, and filesyste
 - Temporary page images contain sensitive document content. RAII removes them on ordinary errors, but cleanup is best-effort and cannot run after forced termination or power loss.
 - The cache uses a fast, non-cryptographic hash and trusts readable cache contents that deserialize to the expected type; it is not designed as a secure integrity boundary.
 - Input PDFs and text-layer contents should be treated as untrusted. Deployments should apply process-level resource limits, isolate writable runtime/cache/temp directories, and restrict access to generated files.
-- Tesseract is invoked without a shell, but its executable is resolved from `PATH` and subprocess execution has no timeout.
+- Tesseract is invoked without a shell and its executable is resolved from `PATH`. Per-process timeouts and captured-output limits are enforced, but no overall job deadline, PDF/resource limit, or guaranteed cross-platform descendant termination is provided.
 
 These are operational cautions for downstream applications, not claims that a particular exploit has been demonstrated.
 
