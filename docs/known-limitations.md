@@ -36,9 +36,11 @@ The repository does not define or verify a complete cross-platform runtime matri
 
 ## Temporary files, output, and failures
 
-OCR images are stored as `page-<number>.png` beneath a temporary directory named `texoryn-<process-id>` in the system temp directory. The path is predictable, the directory is not created using an exclusive secure-temporary-directory API, and cleanup is attempted only after successful completion. Image or directory cleanup errors are ignored; failures earlier in processing can leave temporary page images behind.
+OCR images are stored as `page-<number>.png` beneath a uniquely named, exclusively created invocation directory in the system temp directory. The directory uses private mode `0700` on Unix; Windows uses the temporary directory's inherited ACL. An RAII guard removes the image after each Tesseract attempt and removes the invocation directory on ordinary returns and errors. Cleanup is best-effort during unwinding and cannot run after `SIGKILL` or power loss.
 
-JSONL records are accumulated in memory and written only after all pages have been processed. The output is written to a uniquely created sibling staging file and then renamed; ordinary error paths remove the staging file. Abrupt termination can still leave it behind, and runs targeting the same final output path can race, with no locking. If optional plain-text output fails after JSONL has been written, the command can report failure even though the JSONL file already exists.
+JSONL records are accumulated in memory and written only after all pages have been processed. JSONL and optional TXT are each written to a unique, exclusively created sibling staging file; each is flushed and synchronized before either output is published. Ordinary processing, serialization, and write errors remove owned staging files and preserve previous final outputs. Abrupt termination or power loss can leave uniquely named staging files; no automatic stale-file sweep is performed because a matching filename prefix alone does not prove ownership.
+
+The two final renames are not a cross-file transaction. JSONL is published first. If its rename fails, neither new output is published. If JSONL succeeds but TXT publication fails, the new JSONL remains published, the previous TXT remains, and the parser returns an error that identifies this partial publication. Atomicity and replacement behavior for each rename depend on the host filesystem and platform. Staging-file data is synchronized, but parent directories are not explicitly synchronized, so power-loss durability of the rename is not guaranteed. Concurrent runs can still race on the same final destinations.
 
 Before processing, output paths are resolved and checked so neither output aliases the input PDF and JSONL and text outputs do not alias each other. Canonical paths detect relative, `.`/`..`, and symbolic-link aliases. Existing-file identity checks detect hard links on Unix and Windows where the standard library exposes file identifiers. Case-only aliases between two nonexistent names on a case-insensitive filesystem, and aliases on some remote, virtual, or unusual filesystems, may not be reliably detected. Path validation is not protected against another process replacing paths or links after validation.
 
@@ -48,7 +50,7 @@ PDFium, page text extraction, rendering, Tesseract, serialization, and filesyste
 
 - PDF input and extracted page records are held in memory; PDF bytes are read in full to calculate the cache key. No explicit PDF-size, page-count, render-size, processing-time, or memory limit is enforced.
 - DPI is required to be greater than zero, but has no upper bound. Large values may demand excessive rendering resources.
-- Temporary page images can contain sensitive document content and may remain after an error.
+- Temporary page images contain sensitive document content. RAII removes them on ordinary errors, but cleanup is best-effort and cannot run after forced termination or power loss.
 - The cache uses a fast, non-cryptographic hash and trusts readable cache contents that deserialize to the expected type; it is not designed as a secure integrity boundary.
 - Input PDFs and text-layer contents should be treated as untrusted. Deployments should apply process-level resource limits, isolate writable runtime/cache/temp directories, and restrict access to generated files.
 - Tesseract is invoked without a shell, but its executable is resolved from `PATH` and subprocess execution has no timeout.

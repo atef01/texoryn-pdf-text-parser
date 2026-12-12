@@ -8,17 +8,19 @@ The parser accepts a PDF path and command-line options. It uses PDFium to open t
 
 ## Execution flow
 
-1. Parse the first positional argument as the PDF path and validate the file, language option, and positive DPI.
+1. Parse the first positional argument as the PDF path and validate the file, language option, positive DPI, and output destinations.
 2. Read the PDF bytes to calculate a 64-bit FNV-1a hash for the page OCR cache.
-3. Create the configured cache directory and a temporary directory named `texoryn-<process-id>` below the operating system's temporary directory.
+3. Create the configured cache directory and an exclusively created, uniquely named invocation directory below the operating system's temporary directory. On Unix it has mode `0700`; an ownership guard removes it on ordinary returns and errors.
 4. Bind PDFium: try the library in `--pdfium-dir` when supplied, then try the system library. Load the PDF and enumerate its pages.
 5. For each page, extract its text layer. `--ocr never` uses that layer; `--ocr always` selects OCR; `--ocr auto` selects OCR when the trimmed text layer is fewer than 20 UTF-8 bytes.
-6. When OCR is selected, check that Tesseract and the required language data are available. Read a matching cached OCR result if present; otherwise render the page, save a PNG in the temporary directory, and invoke Tesseract.
+6. When OCR is selected, check that Tesseract and the required language data are available. Read a matching cached OCR result if present; otherwise render the page, save a PNG inside the invocation directory, invoke Tesseract, and remove the image using an ownership guard on success or ordinary failure.
 7. Build a record containing source information, page metadata, language, extraction method, raw text, and normalized text.
-8. Write JSONL to a sibling temporary output path and rename it to the requested output path. If `--txt-out` is supplied, write the plain-text output.
-9. Unless `--keep-cache` was specified, attempt to remove the cache entries for this document. On successful completion, attempt to remove the temporary directory.
+8. Remove the invocation directory, then fully stage JSONL and (if requested) TXT in unique sibling files. Flush and synchronize both staging files before publishing either. Rename JSONL first and TXT second.
+9. Unless `--keep-cache` was specified, attempt to remove the cache entries for this document.
 
 Errors returned by PDFium, page text extraction, OCR, serialization, or file operations stop the run. There is no per-page error record or fallback after a selected OCR operation fails.
+
+The JSONL and TXT renames are independent: if JSONL publication succeeds but TXT publication fails, the JSONL file is new while the prior TXT file remains. The parser reports this partial publication explicitly; two filesystem renames cannot provide a cross-file atomic transaction.
 
 ## Extraction and language selection
 
@@ -38,6 +40,6 @@ The adapter is expected to own subprocess timeouts, strict JSONL validation, and
 
 The cache stores only OCR results as JSON tuples. Its key is derived from the PDF's 64-bit hash, a settings hash, and the 1-based page number. The versioned settings hash includes the requested language, selected Tesseract model names, DPI, and tessdata path string, so different language/model selections do not reuse each other's cache entries. It does not fingerprint the Tesseract binary or trained-data contents; replacing models at the same path can still reuse stale OCR output. The hash is not cryptographic, and malformed cache JSON can fail the run. A follow-up should include the managed model-set identity or verified model checksums.
 
-OCR page images are named `page-<number>.png` in the PID-named temporary directory. The directory is cleaned up only on successful completion, and individual cleanup errors are ignored. The default cache is relative to the process working directory; existing stale entries for other keys are not globally pruned.
+OCR page images are named `page-<number>.png` inside the unique invocation directory and are removed after the Tesseract attempt, including ordinary spawn and nonzero-exit errors. The directory is removed by RAII on ordinary returns; this does not cover `SIGKILL` or power loss. JSONL and TXT each use a unique, exclusively created sibling staging file, which is flushed and synchronized before rename. No automatic stale-temp sweep is performed because a filename prefix alone does not establish safe ownership. The default cache is relative to the process working directory; existing stale entries for other keys are not globally pruned.
 
 See [known limitations](known-limitations.md) for security and resource-management implications and [runtime dependencies](runtime-dependencies.md) for PDFium and OCR requirements.
