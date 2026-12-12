@@ -1,0 +1,48 @@
+# Runtime dependencies
+
+This document separates tools needed to develop/build the parser from components needed to run it. The runtime assets currently present on a development machine are not necessarily part of a clone or release.
+
+## Development and build dependencies
+
+| Component | Purpose |
+|---|---|
+| Rust 2021 toolchain and Cargo | Compile and run the Rust application. |
+| `pdfium-render` 0.8 | Rust PDFium bindings; configured with `pdfium_latest` and `image` features in `Cargo.toml`. |
+| `serde` with `derive`, and `serde_json` | Serialize page records and read/write cached OCR tuples. |
+| `Cargo.lock` | Records the dependency resolution used by Cargo. |
+
+The crate manifest specifies compatible version ranges; the lockfile records the resolved versions. The parser does not expose a library API; its current integration surface is the CLI and its files.
+
+## Required at runtime
+
+### PDFium
+
+PDFium is required for all PDF processing, including text-layer-only extraction. `--pdfium-dir DIR` directs the parser to try a library in that directory. If that binding attempt fails, the code also attempts to bind to a system PDFium library. If neither works, the parser returns an error.
+
+The local asset snapshot contains `pdfium/lib/libpdfium.so`, reports PDFium version 160.0 (build 8193.0), and is an ELF 64-bit Linux x86-64 library. The `pdfium/` directory is ignored by Git, so it is not included in the repository's tracked files. A clean clone therefore needs a separately provisioned compatible PDFium library.
+
+The bundled runtime currently targets **Linux x86-64 only**. The Rust crate may support other targets with suitable external runtimes, but this repository does not currently provide or document a verified PDFium binary/runtime matrix for them. The system PDFium fallback is environment-dependent.
+
+The local library's dynamic dependencies resolve on the audit host. Deployment systems must still provide compatible system libraries and a compatible loader; the host result does not guarantee portability to another Linux distribution.
+
+## Optional OCR runtime
+
+Tesseract is only needed when the selected OCR policy actually uses OCR. The executable is launched by the name `tesseract`, so it must be available on `PATH`. When OCR is selected, the parser calls `tesseract --list-langs` and checks that every requested language is listed before processing the OCR page.
+
+The required trained data depends on the selected language:
+
+| Parser language | Tesseract languages requested |
+|---|---|
+| `ar` | `ara` |
+| `fr` | `fra` |
+| unresolved `auto` | `ara+fra` |
+
+`--tessdata DIR` supplies an explicit trained-data directory to Tesseract. Otherwise the Tesseract installation's configured/default data location is used. OCR also depends on PDFium rendering the page and the image being saved before Tesseract is invoked.
+
+The local `tessdata_best/` snapshot contains `ara.traineddata` and `eng.traineddata`, but not `fra.traineddata`. The parser has no `--lang en` option; English data does not make English an explicitly supported parser language. Like `pdfium/`, `tessdata_best/` is ignored by Git and absent from the tracked repository.
+
+## Runtime provisioning status
+
+This parser repository does not currently download, checksum-verify, or install PDFium or Tesseract assets. Nor does it publish a verified multi-platform parser/runtime matrix here.
+
+The future main Python application (`atef01/Texoryn`) is intended to detect OS and architecture, download a compatible parser release, verify the release checksum, install the executable into a managed runtime directory, and invoke it through an adapter. That managed runtime system is **not implemented yet**. Tesseract and its trained data remain separate optional OCR runtime requirements in the current design.

@@ -1,40 +1,63 @@
-# Texoryn
+# Texoryn PDF Text Parser
 
-Texoryn is a generic Arabic/French PDF full-text extractor inspired by the OCR/rendering pipeline in `rag-parse-pdfium`.
+Texoryn PDF Text Parser is an independent Rust component in the Texoryn ecosystem. It extracts generic PDF page text from an existing text layer and can use Tesseract OCR for pages selected for OCR. It emits one JSONL record per page and can optionally write a plain-text document.
 
-It deliberately does **not** implement JORT logic. It does not split announcements, detect JORT IDs, classify categories, infer titles, extract entities, or apply JORT-specific footer/header rules. It writes one JSONL record per PDF page and can also write one plain-text document.
+It does not implement application APIs, ingestion workflows, document classification, JORT-specific parsing, or a frontend. In particular, it does not split announcements, identify JORT IDs, classify categories, infer titles, extract entities, or apply JORT-specific header/footer rules.
 
-## Requirements
+## Repository relationship
 
-- Rust/Cargo
-- PDFium (system library or `--pdfium-dir`)
-- Tesseract for scanned pages
-- `tesseract-ocr-ara` for Arabic and `tesseract-ocr-fra` for French
+- [`atef01/Texoryn`](https://github.com/atef01/Texoryn) is the main Python application.
+- [`atef01/texoryn-pdf-text-parser`](https://github.com/atef01/texoryn-pdf-text-parser) is this independent Rust parser.
+
+The future Python application is intended to detect the supported operating system and architecture, download a compatible parser release, verify its checksum, install it in a managed runtime directory, invoke it through a Python parser adapter, and validate and normalize its JSONL output. **That managed runtime and adapter are not implemented yet.** The parser must currently be built or otherwise provided and invoked separately.
+
+## Current status
+
+Text-layer extraction is implemented. OCR is conditional on Tesseract and compatible trained data, and should not be considered fully functional in the current repository snapshot:
+
+- The local bundled PDFium library is Linux x86-64 specific, and the `pdfium/` and `tessdata_best/` asset directories are ignored by Git rather than included in a clone.
+- The local `tessdata_best/` directory contains Arabic and English trained data but no French `fra.traineddata`.
+- With `--lang auto`, unresolved language selection requests both Arabic and French OCR data.
+- A PNG rendering failure involving an `UnsupportedError` was previously reported but has not been reproduced as part of this documentation work.
+
+See [known limitations](docs/known-limitations.md) for the full status.
+
+## Development requirements
+
+- Rust 2021 toolchain and Cargo.
+- Cargo dependencies declared in `Cargo.toml` and locked in `Cargo.lock`.
+
+The parser uses `pdfium-render` with the `pdfium_latest` and `image` features, plus `serde` and `serde_json`. These are development/build dependencies; they do not bundle the PDFium runtime library or Tesseract OCR language data into a Git clone.
+
+## Runtime requirements
+
+- A compatible PDFium library is required for all parsing, including text-layer extraction. The parser first tries `--pdfium-dir` when provided and then falls back to a system PDFium library.
+- Tesseract is required only when a page is selected for OCR. The requested trained data must be available to Tesseract.
+- The only currently observed bundled PDFium runtime targets Linux x86-64. No verified runtime assets for other operating systems or architectures are tracked.
+
+See [runtime dependencies](docs/runtime-dependencies.md) for details and the distinction between development dependencies, required runtime components, and optional OCR components.
 
 ## Usage
 
 ```bash
-cargo run --release -- input.pdf \
+texoryn input.pdf \
   --lang ar \
   --out output.jsonl \
   --txt-out output.txt
 ```
 
-French:
+During development, the executable can be run with Cargo:
 
 ```bash
 cargo run --release -- input.pdf --lang fr --out output.jsonl
 ```
 
-Useful options:
+The complete argument and exit contract is in the [CLI reference](docs/cli-reference.md). The [output schema](docs/output-schema.md) documents JSONL fields and normalization.
 
-- `--lang ar|fr|auto`
-- `--ocr auto|always|never`
-- `--dpi 300`
-- `--tessdata DIR`
-- `--pdfium-dir DIR`
-- `--cache DIR`
-- `--keep-cache`
+## Documentation
 
-The output contains `source_filename`, page information, selected language, extraction method, OCR confidence when available, original page text, and whitespace-normalized text.
-
+- [Architecture](docs/architecture.md)
+- [CLI reference](docs/cli-reference.md)
+- [Output schema](docs/output-schema.md)
+- [Runtime dependencies](docs/runtime-dependencies.md)
+- [Known limitations](docs/known-limitations.md)

@@ -1,0 +1,41 @@
+# Architecture
+
+## Component boundary
+
+This repository, [`atef01/texoryn-pdf-text-parser`](https://github.com/atef01/texoryn-pdf-text-parser), is an independent Rust PDF extraction component. The separate [`atef01/Texoryn`](https://github.com/atef01/Texoryn) repository is the main Python application. This parser does not include that application's API, storage, ingestion, retrieval, or user interface.
+
+The parser accepts a PDF path and command-line options. It uses PDFium to open the document and enumerate pages. For each page it reads the text layer, selects an extractor according to `--ocr`, obtains the text from the layer or (when selected) renders the page for Tesseract, then builds a page record. It accumulates records in memory before writing JSONL. It can also write a plain-text output with page separators.
+
+## Execution flow
+
+1. Parse the first positional argument as the PDF path and validate the file, language option, and positive DPI.
+2. Read the PDF bytes to calculate a 64-bit FNV-1a hash for the page OCR cache.
+3. Create the configured cache directory and a temporary directory named `texoryn-<process-id>` below the operating system's temporary directory.
+4. Bind PDFium: try the library in `--pdfium-dir` when supplied, then try the system library. Load the PDF and enumerate its pages.
+5. For each page, extract its text layer. `--ocr never` uses that layer; `--ocr always` selects OCR; `--ocr auto` selects OCR when the trimmed text layer is fewer than 20 UTF-8 bytes.
+6. When OCR is selected, check that Tesseract and the required language data are available. Read a matching cached OCR result if present; otherwise render the page, save a PNG in the temporary directory, and invoke Tesseract.
+7. Build a record containing source information, page metadata, language, extraction method, raw text, and normalized text.
+8. Write JSONL to a sibling temporary output path and rename it to the requested output path. If `--txt-out` is supplied, write the plain-text output.
+9. Unless `--keep-cache` was specified, attempt to remove the cache entries for this document. On successful completion, attempt to remove the temporary directory.
+
+Errors returned by PDFium, page text extraction, OCR, serialization, or file operations stop the run. There is no per-page error record or fallback after a selected OCR operation fails.
+
+## Extraction and language selection
+
+Text-layer extraction reads the page text and trims its outer whitespace. It does not need Tesseract, but still requires PDFium. `--ocr auto` is based only on the trimmed text layer's UTF-8 byte length; it does not assess whether the text is legible or accurate.
+
+With `--lang auto`, the parser counts Arabic-block characters and ASCII/Latin-1-range characters in the text layer. It selects `ar` when Arabic exceeds Latin and has more than three characters, `fr` when the Latin count exceeds three, and otherwise leaves the language unresolved as `auto`. For OCR, unresolved `auto` maps to Tesseract's `ara+fra` language selection. This is a narrow heuristic, not general language detection.
+
+## Future Texoryn application integration
+
+The planned main Python application will manage compatible parser releases: detect a supported OS and architecture, download a compatible release, verify its checksum, install it into a managed runtime directory, execute it through a Python parser adapter, and validate and normalize the JSONL records. This managed runtime and adapter are **future capabilities and are not implemented in this repository or in the current main application setup**.
+
+The adapter is expected to own subprocess timeouts, strict JSONL validation, and conversion into application-level normalized models. The Rust executable currently emits JSONL but does not implement that adapter contract.
+
+## Cache and temporary data
+
+The cache stores only OCR results as JSON tuples. Its key is derived from the PDF's 64-bit hash, a settings hash, and the 1-based page number. The settings hash includes the requested language, DPI, and tessdata path string; it does not fingerprint the Tesseract binary or trained-data contents. The hash is not cryptographic. Cache files are not versioned, and malformed cache JSON can fail the run.
+
+OCR page images are named `page-<number>.png` in the PID-named temporary directory. The directory is cleaned up only on successful completion, and individual cleanup errors are ignored. The default cache is relative to the process working directory; existing stale entries for other keys are not globally pruned.
+
+See [known limitations](known-limitations.md) for security and resource-management implications and [runtime dependencies](runtime-dependencies.md) for PDFium and OCR requirements.
