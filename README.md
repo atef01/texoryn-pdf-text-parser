@@ -19,6 +19,9 @@ Text-layer extraction is implemented. OCR is conditional on Tesseract and compat
 - The CLI accepts `--lang ar`, `fr`, `en`, and `auto`. `auto` uses `ara+fra+eng` for OCR and leaves the JSONL language label as `auto`; it does not claim single-language detection.
 - The local `tessdata_best/` directory contains Arabic and English trained data but no French `fra.traineddata`; therefore `fr` and `auto` require other suitable data.
 - PNG encoding is enabled and covered by a rendered-image round-trip test. Arabic OCR has been manually verified when its model is available.
+- Input size, page count, DPI, rendered dimensions, rendered pixels, and overall processing time have configurable limits. Defaults are conservative starting values and have not yet been benchmarked against a representative corpus.
+- OCR output is read from Tesseract TSV; `ocr_confidence` is the arithmetic mean of valid word confidences (0–100), not a calibrated probability. Blank OCR pages retain empty text and null confidence.
+- OCR cache keys use SHA-256 for the PDF, settings, and actual selected trained-data files, and include the Tesseract version. Caching is disabled when the active trained-data directory cannot be confirmed; entries are atomically staged and retained.
 
 See [known limitations](docs/known-limitations.md) for the full status.
 
@@ -27,7 +30,7 @@ See [known limitations](docs/known-limitations.md) for the full status.
 - Rust 2021 toolchain and Cargo.
 - Cargo dependencies declared in `Cargo.toml` and locked in `Cargo.lock`.
 
-The parser uses `pdfium-render` with the `pdfium_latest` and `image` features, `image` with PNG support, plus `serde` and `serde_json`. These are development/build dependencies; they do not bundle the PDFium runtime library or Tesseract OCR language data into a Git clone.
+The parser uses `pdfium-render` with the `pdfium_latest` and `image` features, `image` with PNG support, `serde`, `serde_json`, and `sha2` for cryptographic cache identity. These are development/build dependencies; they do not bundle the PDFium runtime library or Tesseract OCR language data into a Git clone.
 
 ## Runtime requirements
 

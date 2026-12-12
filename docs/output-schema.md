@@ -13,11 +13,11 @@ The parser writes one JSON object followed by a newline for each PDF page. There
 | `language` | string | Requested parser label: `ar`, `fr`, `en`, or `auto`. `auto` denotes multilingual OCR mode and does not claim that a single language was identified. |
 | `extractor` | string | `"text_layer"` or `"ocr"`. |
 | `ocr` | boolean | `true` exactly when `extractor` is `"ocr"`; otherwise `false`. |
-| `ocr_confidence` | number or `null` | Optional confidence value. Current code returns `null` for text-layer and Tesseract results. |
+| `ocr_confidence` | number or `null` | For OCR pages with valid recognized-word confidence values, the arithmetic mean of Tesseract TSV word confidences on the 0–100 scale. It is not a calibrated probability. Text-layer pages and blank/no-valid-word OCR pages use `null`. |
 | `text` | string | Page text from the text layer or Tesseract. Outer whitespace is trimmed; text-layer CRLF line endings are converted to LF. |
 | `text_norm` | string | Normalized text formed by trimming each line, dropping empty lines, and joining remaining lines with one ASCII space. |
 
-`page` and `page_count` are Rust `u32` values serialized as JSON numbers. `ocr_confidence` is `Option<f32>` and is currently always `null`; consumers should not assume a confidence score exists.
+`page` and `page_count` are Rust `u32` values serialized as JSON numbers. `ocr_confidence` is `Option<f32>` and remains nullable. TSV structural rows are excluded; malformed/negative/non-finite/out-of-range word confidence values are ignored. If no valid word scores remain, the value is `null`. A successful Tesseract TSV response with no words is treated as an empty/blank OCR result (`text` and `text_norm` empty, confidence `null`), not as an execution failure. Process errors and malformed TSV are invocation failures rather than empty page records.
 
 ## Examples
 
@@ -33,7 +33,7 @@ OCR page:
 {"source_filename":"scan.pdf","source_path":"inputs/scan.pdf","page":1,"page_count":1,"language":"ar","extractor":"ocr","ocr":true,"ocr_confidence":null,"text":"نص مستخرج","text_norm":"نص مستخرج"}
 ```
 
-These examples show the serialized field types and relationships. Actual text, language labels, and paths depend on the input and runtime.
+These examples show the serialized field types and relationships. Actual text, language labels, and paths depend on the input and runtime. A non-null OCR confidence is a descriptive average, not a probability that the complete page transcription is correct.
 
 ## Normalization and optional plain text
 

@@ -9,7 +9,8 @@ This document separates tools needed to develop/build the parser from components
 | Rust 2021 toolchain and Cargo | Compile and run the Rust application. |
 | `pdfium-render` 0.8 | Rust PDFium bindings; configured with `pdfium_latest` and `image` features in `Cargo.toml`. |
 | `image` 0.25 with `png` | Encode and decode rendered OCR pages as PNG; the renderer's JPEG feature remains enabled through feature unification. |
-| `serde` with `derive`, and `serde_json` | Serialize page records and read/write cached OCR tuples. |
+| `serde` with `derive`, and `serde_json` | Serialize page records and validate OCR cache entries. |
+| `sha2` | Stream SHA-256 fingerprints of input PDFs, OCR settings, and selected trained-data files. |
 | `Cargo.lock` | Records the dependency resolution used by Cargo. |
 
 The crate manifest specifies compatible version ranges; the lockfile records the resolved versions. The parser does not expose a library API; its current integration surface is the CLI and its files.
@@ -28,7 +29,7 @@ The local library's dynamic dependencies resolve on the audit host. Deployment s
 
 ## Optional OCR runtime
 
-Tesseract is only needed when the selected OCR policy actually uses OCR. The executable is launched by the name `tesseract`, so it must be available on `PATH`. When OCR is selected, the parser calls `tesseract --list-langs` and checks that every requested language is listed before processing the OCR page.
+Tesseract is only needed when the selected OCR policy actually uses OCR. Its executable must be available on `PATH`; the parser resolves it once and reuses the same executable for preflight, version identification, and OCR. When OCR is selected, the parser calls `--list-langs` and checks that every requested language is listed before processing the OCR page.
 
 The required trained data depends on the selected language:
 
@@ -42,6 +43,8 @@ The required trained data depends on the selected language:
 `--tessdata DIR` supplies an explicit trained-data directory to Tesseract. Otherwise the Tesseract installation's configured/default data location is used. Every model in the selection must be available in that active directory; preflight reports all missing model names (for example, `Tesseract language models not installed: ara, fra, eng`) and does not silently select a subset. OCR also depends on PDFium rendering the page and the image being saved before Tesseract is invoked.
 
 The local `tessdata_best/` snapshot contains `ara.traineddata` and `eng.traineddata`, but not `fra.traineddata`. The parser supports explicit `--lang en` when `eng.traineddata` is available. The local bundle therefore supports `ar` and `en`, but not `fr` or `auto` (which requires all three models). Like `pdfium/`, `tessdata_best/` is ignored by Git and absent from the tracked repository.
+
+The parser requests Tesseract TSV output so it can recover word-level confidence. For cache identity it hashes the actual selected `.traineddata` contents. An explicit `--tessdata` directory is passed to preflight and OCR and takes precedence over `TESSDATA_PREFIX`. Otherwise, a directory reported by the resolved executable's `--list-langs` output is authoritative. If that output omits the path, a configured `TESSDATA_PREFIX` is accepted only when exactly one supported prefix location contains every requested model. Without an explicit or authoritative directory, caching is disabled; the parser does not infer active data from conventional paths. OCR can still proceed after preflight.
 
 ## Runtime provisioning status
 
