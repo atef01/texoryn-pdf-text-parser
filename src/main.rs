@@ -385,3 +385,134 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::GenericImageView;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    };
+
+    static PDFIUM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let path = env::temp_dir().join(format!(
+                "texoryn-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn text_pdf() -> Vec<u8> {
+        let stream = |content: &str| {
+            format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                content.len(),
+                content
+            )
+        };
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>".to_string(),
+            stream("BT /F1 14 Tf 72 700 Td (Alpha baseline line) Tj 0 -25 Td (Second baseline line) Tj ET"),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".to_string(),
+            stream("BT /F1 14 Tf 72 700 Td (Beta page two) Tj ET"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = vec![0];
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", index + 1, object));
+        }
+
+        let xref_offset = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()));
+        for offset in offsets.iter().skip(1) {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            offsets.len(),
+            xref_offset
+        ));
+        pdf.into_bytes()
+    }
+
+    fn write_test_pdf(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        let pdf_path = dir.join("text-baseline.pdf");
+        fs::write(&pdf_path, text_pdf())?;
+        Ok(pdf_path)
+    }
+
+    #[test]
+    fn rendered_page_round_trips_as_png() -> Result<(), Box<dyn Error>> {
+        let _guard = PDFIUM_TEST_LOCK.lock().expect("PDFium test lock poisoned");
+        let dir = TestDir::new()?;
+        let pdf_path = write_test_pdf(dir.path())?;
+        let pdfium_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("pdfium/lib");
+        let pdfium = bind_pdfium(Some(&pdfium_dir))?;
+        let document = pdfium.load_pdf_from_file(&pdf_path, None)?;
+        let page = document.pages().iter().next().ok_or("missing first page")?;
+        let rendered = page
+            .render_with_config(&PdfRenderConfig::new().set_target_width(612))?
+            .as_image();
+        let expected_pixels = rendered.to_rgba8();
+        let png_path = dir.path().join("rendered.png");
+
+        rendered.save(&png_path)?;
+
+        assert!(fs::metadata(&png_path)?.len() > 0);
+        let decoded = image::open(&png_path)?;
+        assert_eq!(decoded.dimensions(), expected_pixels.dimensions());
+        assert_eq!(decoded.to_rgba8(), expected_pixels);
+        assert!(expected_pixels.pixels().any(|pixel| pixel[0] < 250));
+        Ok(())
+    }
+
+    #[test]
+    fn text_layer_extraction_and_normalization_are_unchanged() -> Result<(), Box<dyn Error>> {
+        let _guard = PDFIUM_TEST_LOCK.lock().expect("PDFium test lock poisoned");
+        let dir = TestDir::new()?;
+        let pdf_path = write_test_pdf(dir.path())?;
+        let pdfium_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("pdfium/lib");
+        let pdfium = bind_pdfium(Some(&pdfium_dir))?;
+        let document = pdfium.load_pdf_from_file(&pdf_path, None)?;
+        let pages = document.pages();
+
+        assert_eq!(pages.len(), 2);
+        let text = pages
+            .iter()
+            .map(|page| page.text().map(|text| text.all().replace("\r\n", "\n")))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(text[0], "Alpha baseline line\nSecond baseline line");
+        assert_eq!(
+            normalize_text(&text[0]),
+            "Alpha baseline line Second baseline line"
+        );
+        assert_eq!(text[1], "Beta page two");
+        assert_eq!(normalize_text(&text[1]), "Beta page two");
+        Ok(())
+    }
+}
