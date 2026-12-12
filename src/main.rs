@@ -1,4 +1,4 @@
-//! Texoryn: generic Arabic/French PDF full-text extraction.
+//! Texoryn: generic Arabic/French/English PDF full-text extraction.
 //!
 //! This tool intentionally has no JORT-specific logic. It extracts one JSONL
 //! record per PDF page, using the PDF text layer when usable and Tesseract OCR
@@ -20,12 +20,50 @@ enum OcrMode {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OcrLanguage {
+    Arabic,
+    French,
+    English,
+    Auto,
+}
+
+impl OcrLanguage {
+    fn parse(value: &str) -> Result<Self, Box<dyn Error>> {
+        match value {
+            "ar" => Ok(Self::Arabic),
+            "fr" => Ok(Self::French),
+            "en" => Ok(Self::English),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!("invalid --lang value: {}", other).into()),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Arabic => "ar",
+            Self::French => "fr",
+            Self::English => "en",
+            Self::Auto => "auto",
+        }
+    }
+
+    fn tesseract_models(self) -> &'static str {
+        match self {
+            Self::Arabic => "ara",
+            Self::French => "fra",
+            Self::English => "eng",
+            Self::Auto => "ara+fra+eng",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Args {
     pdf: PathBuf,
     out: PathBuf,
     txt_out: Option<PathBuf>,
-    lang: String,
+    lang: OcrLanguage,
     ocr: OcrMode,
     dpi: u32,
     tessdata: Option<PathBuf>,
@@ -53,7 +91,7 @@ fn usage() -> &'static str {
 Options:\n\
   --out PATH             JSONL output (default: <pdf-stem>.jsonl)\n\
   --txt-out PATH         optional plain-text output\n\
-  --lang ar|fr|auto      OCR language (default: auto)\n\
+  --lang ar|fr|en|auto   OCR language (default: auto)\n\
   --ocr auto|always|never OCR policy (default: auto)\n\
   --dpi N                OCR render DPI (default: 300)\n\
   --tessdata DIR         Tesseract traineddata directory\n\
@@ -64,7 +102,10 @@ Options:\n\
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
-    let mut values = env::args().skip(1).collect::<Vec<_>>();
+    parse_args_from(env::args().skip(1).collect())
+}
+
+fn parse_args_from(mut values: Vec<String>) -> Result<Args, Box<dyn Error>> {
     if values.iter().any(|v| v == "-h" || v == "--help") {
         println!("{}", usage());
         std::process::exit(0);
@@ -75,7 +116,7 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
     let pdf = PathBuf::from(values.remove(0));
     let mut out = pdf.with_extension("jsonl");
     let mut txt_out = None;
-    let mut lang = "auto".to_string();
+    let mut lang = OcrLanguage::Auto;
     let mut ocr = OcrMode::Auto;
     let mut dpi = 300;
     let mut tessdata = None;
@@ -96,7 +137,7 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         match flag.as_str() {
             "--out" => out = PathBuf::from(next(&mut i)?),
             "--txt-out" => txt_out = Some(PathBuf::from(next(&mut i)?)),
-            "--lang" => lang = next(&mut i)?,
+            "--lang" => lang = OcrLanguage::parse(&next(&mut i)?)?,
             "--ocr" => {
                 ocr = match next(&mut i)?.as_str() {
                     "auto" => OcrMode::Auto,
@@ -116,9 +157,6 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
     }
     if !pdf.is_file() {
         return Err(format!("PDF does not exist: {}", pdf.display()).into());
-    }
-    if !matches!(lang.as_str(), "ar" | "fr" | "auto") {
-        return Err(format!("invalid --lang value: {}", lang).into());
     }
     if dpi == 0 {
         return Err("--dpi must be greater than zero".into());
@@ -154,33 +192,28 @@ fn normalize_text(text: &str) -> String {
         .join(" ")
 }
 
-fn language_for_text(text: &str) -> String {
-    let arabic = text
-        .chars()
-        .filter(|c| ('\u{0600}'..='\u{06ff}').contains(c))
-        .count();
-    let latin = text
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic() || ('À'..='ÿ').contains(c))
-        .count();
-    if arabic > latin && arabic > 3 {
-        "ar".into()
-    } else if latin > 3 {
-        "fr".into()
+fn missing_tesseract_models(required: &str, listed: &str) -> Vec<String> {
+    required
+        .split('+')
+        .filter(|required| !listed.lines().any(|line| line.trim() == *required))
+        .map(str::to_string)
+        .collect()
+}
+
+fn missing_tesseract_models_error(missing: &[String]) -> String {
+    let noun = if missing.len() == 1 {
+        "language model"
     } else {
-        "auto".into()
-    }
+        "language models"
+    };
+    format!("Tesseract {} not installed: {}", noun, missing.join(", "))
 }
 
-fn tesseract_lang(lang: &str) -> &str {
-    match lang {
-        "ar" => "ara",
-        "fr" => "fra",
-        _ => "ara+fra",
-    }
+fn output_language(lang: OcrLanguage) -> &'static str {
+    lang.as_str()
 }
 
-fn check_tesseract(lang: &str, tessdata: Option<&Path>) -> Result<(), Box<dyn Error>> {
+fn check_tesseract(lang: OcrLanguage, tessdata: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let mut cmd = Command::new("tesseract");
     cmd.arg("--list-langs");
     if let Some(dir) = tessdata {
@@ -194,10 +227,9 @@ fn check_tesseract(lang: &str, tessdata: Option<&Path>) -> Result<(), Box<dyn Er
         return Err(String::from_utf8_lossy(&output.stderr).to_string().into());
     }
     let listed = String::from_utf8_lossy(&output.stdout);
-    for required in lang.split('+') {
-        if !listed.lines().any(|line| line.trim() == required) {
-            return Err(format!("Tesseract language '{}' is not installed", required).into());
-        }
+    let missing = missing_tesseract_models(lang.tesseract_models(), &listed);
+    if !missing.is_empty() {
+        return Err(missing_tesseract_models_error(&missing).into());
     }
     Ok(())
 }
@@ -220,7 +252,7 @@ fn ocr_page(
     page: &PdfPage,
     page_number: u32,
     dpi: u32,
-    lang: &str,
+    lang: OcrLanguage,
     tessdata: Option<&Path>,
     tmp: &Path,
 ) -> Result<(String, Option<f32>), Box<dyn Error>> {
@@ -233,7 +265,7 @@ fn ocr_page(
     let mut cmd = Command::new("tesseract");
     cmd.arg(&image_path).arg("stdout").args([
         "-l",
-        tesseract_lang(lang),
+        lang.tesseract_models(),
         "--psm",
         "3",
         "--oem",
@@ -260,18 +292,22 @@ fn cache_path(cache: &Path, pdf_hash: &str, settings_hash: &str, page: u32) -> P
     cache.join(format!("{pdf_hash}_{settings_hash}_p{page}.json"))
 }
 
+fn cache_settings(lang: OcrLanguage, dpi: u32, tessdata: Option<&Path>) -> String {
+    format!(
+        "ocr-cache-v2:{}:{}:{}:{}",
+        lang.as_str(),
+        lang.tesseract_models(),
+        dpi,
+        tessdata
+            .map(|path| path.display().to_string())
+            .unwrap_or_default()
+    )
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = parse_args()?;
     let pdf_hash = hash64(&fs::read(&args.pdf)?);
-    let settings = format!(
-        "{}:{}:{}",
-        args.lang,
-        args.dpi,
-        args.tessdata
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
-    );
+    let settings = cache_settings(args.lang, args.dpi, args.tessdata.as_deref());
     let settings_hash = hash64(settings.as_bytes());
     let tmp = env::temp_dir().join(format!("texoryn-{}", std::process::id()));
     fs::create_dir_all(&tmp)?;
@@ -286,11 +322,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (index, page) in document.pages().iter().enumerate() {
         let page_number = index as u32 + 1;
         let layer = page.text()?.all().replace("\r\n", "\n");
-        let selected_lang = if args.lang == "auto" {
-            language_for_text(&layer)
-        } else {
-            args.lang.clone()
-        };
         let use_ocr = match args.ocr {
             OcrMode::Always => true,
             OcrMode::Never => false,
@@ -298,7 +329,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         let (text, confidence, extractor) = if use_ocr {
             if !ocr_checked {
-                check_tesseract(tesseract_lang(&selected_lang), args.tessdata.as_deref())?;
+                check_tesseract(args.lang, args.tessdata.as_deref())?;
                 ocr_checked = true;
             }
             let path = cache_path(&args.cache_dir, &pdf_hash, &settings_hash, page_number);
@@ -310,7 +341,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &page,
                     page_number,
                     args.dpi,
-                    &selected_lang,
+                    args.lang,
                     args.tessdata.as_deref(),
                     &tmp,
                 )?;
@@ -320,15 +351,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         } else {
             (layer.trim().to_string(), None, "text_layer")
-        };
-        let language = if args.lang == "auto" {
-            if selected_lang == "auto" {
-                language_for_text(&text)
-            } else {
-                selected_lang
-            }
-        } else {
-            args.lang.clone()
         };
         let normalized = normalize_text(&text);
         if !normalized.is_empty() {
@@ -344,7 +366,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             source_path: args.pdf.display().to_string(),
             page: page_number,
             page_count,
-            language,
+            language: output_language(args.lang).to_string(),
             extractor: extractor.to_string(),
             ocr: extractor == "ocr",
             ocr_confidence: confidence,
@@ -514,5 +536,105 @@ mod tests {
         assert_eq!(text[1], "Beta page two");
         assert_eq!(normalize_text(&text[1]), "Beta page two");
         Ok(())
+    }
+
+    #[test]
+    fn explicit_languages_map_to_their_tesseract_models() {
+        assert_eq!(OcrLanguage::Arabic.tesseract_models(), "ara");
+        assert_eq!(OcrLanguage::French.tesseract_models(), "fra");
+        assert_eq!(OcrLanguage::English.tesseract_models(), "eng");
+    }
+
+    #[test]
+    fn auto_maps_to_all_supported_tesseract_models() {
+        assert_eq!(OcrLanguage::Auto.tesseract_models(), "ara+fra+eng");
+    }
+
+    #[test]
+    fn cli_accepts_supported_languages_and_rejects_unsupported_values() -> Result<(), Box<dyn Error>>
+    {
+        let dir = TestDir::new()?;
+        let pdf_path = write_test_pdf(dir.path())?;
+        for (value, expected) in [
+            ("ar", OcrLanguage::Arabic),
+            ("fr", OcrLanguage::French),
+            ("en", OcrLanguage::English),
+            ("auto", OcrLanguage::Auto),
+        ] {
+            let args = parse_args_from(vec![
+                pdf_path.to_string_lossy().to_string(),
+                "--lang".to_string(),
+                value.to_string(),
+            ])?;
+            assert_eq!(args.lang, expected);
+        }
+
+        let error = parse_args_from(vec![
+            pdf_path.to_string_lossy().to_string(),
+            "--lang".to_string(),
+            "de".to_string(),
+        ])
+        .err()
+        .ok_or("unsupported language unexpectedly accepted")?;
+        assert!(error.to_string().contains("invalid --lang value: de"));
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_reports_one_missing_model() {
+        assert_eq!(
+            missing_tesseract_models("ara+fra+eng", "List of available languages:\nara\neng\n"),
+            vec!["fra"]
+        );
+    }
+
+    #[test]
+    fn preflight_reports_all_missing_models() {
+        assert_eq!(
+            missing_tesseract_models("ara+fra+eng", "List of available languages:\nara\n"),
+            vec!["fra", "eng"]
+        );
+    }
+
+    #[test]
+    fn auto_preflight_requires_all_three_models() {
+        let missing = missing_tesseract_models(
+            OcrLanguage::Auto.tesseract_models(),
+            "List of available languages:\nara\neng\n",
+        );
+        assert_eq!(missing, vec!["fra"]);
+    }
+
+    #[test]
+    fn auto_language_label_remains_unclassified() {
+        assert_eq!(OcrLanguage::Auto.as_str(), "auto");
+        assert_eq!(output_language(OcrLanguage::Auto), "auto");
+    }
+
+    #[test]
+    fn missing_model_errors_list_all_missing_models() {
+        assert_eq!(
+            missing_tesseract_models_error(&["fra".to_string()]),
+            "Tesseract language model not installed: fra"
+        );
+        assert_eq!(
+            missing_tesseract_models_error(&["fra".to_string(), "eng".to_string()]),
+            "Tesseract language models not installed: fra, eng"
+        );
+    }
+
+    #[test]
+    fn cache_settings_separate_language_and_model_selection() {
+        let arabic = cache_settings(OcrLanguage::Arabic, 300, None);
+        let english = cache_settings(OcrLanguage::English, 300, None);
+        let auto = cache_settings(OcrLanguage::Auto, 300, None);
+        let auto_other_dir =
+            cache_settings(OcrLanguage::Auto, 300, Some(Path::new("/another/tessdata")));
+
+        assert_ne!(arabic, english);
+        assert_ne!(english, auto);
+        assert_ne!(auto, auto_other_dir);
+        assert!(auto.contains("ara+fra+eng"));
+        assert!(auto.starts_with("ocr-cache-v2:"));
     }
 }

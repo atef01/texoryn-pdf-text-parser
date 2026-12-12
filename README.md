@@ -16,9 +16,9 @@ The future Python application is intended to detect the supported operating syst
 Text-layer extraction is implemented. OCR is conditional on Tesseract and compatible trained data, and should not be considered fully functional in the current repository snapshot:
 
 - The local bundled PDFium library is Linux x86-64 specific, and the `pdfium/` and `tessdata_best/` asset directories are ignored by Git rather than included in a clone.
-- The local `tessdata_best/` directory contains Arabic and English trained data but no French `fra.traineddata`.
-- With `--lang auto`, unresolved language selection requests both Arabic and French OCR data.
-- A PNG rendering failure involving an `UnsupportedError` was previously reported but has not been reproduced as part of this documentation work.
+- The CLI accepts `--lang ar`, `fr`, `en`, and `auto`. `auto` uses `ara+fra+eng` for OCR and leaves the JSONL language label as `auto`; it does not claim single-language detection.
+- The local `tessdata_best/` directory contains Arabic and English trained data but no French `fra.traineddata`; therefore `fr` and `auto` require other suitable data.
+- PNG encoding is enabled and covered by a rendered-image round-trip test. Arabic OCR has been manually verified when its model is available.
 
 See [known limitations](docs/known-limitations.md) for the full status.
 
@@ -27,7 +27,7 @@ See [known limitations](docs/known-limitations.md) for the full status.
 - Rust 2021 toolchain and Cargo.
 - Cargo dependencies declared in `Cargo.toml` and locked in `Cargo.lock`.
 
-The parser uses `pdfium-render` with the `pdfium_latest` and `image` features, plus `serde` and `serde_json`. These are development/build dependencies; they do not bundle the PDFium runtime library or Tesseract OCR language data into a Git clone.
+The parser uses `pdfium-render` with the `pdfium_latest` and `image` features, `image` with PNG support, plus `serde` and `serde_json`. These are development/build dependencies; they do not bundle the PDFium runtime library or Tesseract OCR language data into a Git clone.
 
 ## Runtime requirements
 

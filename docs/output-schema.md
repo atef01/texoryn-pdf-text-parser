@@ -10,7 +10,7 @@ The parser writes one JSON object followed by a newline for each PDF page. There
 | `source_path` | string | Input path as supplied, using the path's display representation. It is not canonicalized and may be relative. |
 | `page` | integer | 1-based page number. |
 | `page_count` | integer | Total number of pages in the loaded document; repeated on every record. |
-| `language` | string | Selected/requested parser label: `ar`, `fr`, or potentially unresolved `auto`. This is a heuristic label, not a verified language classification. |
+| `language` | string | Requested parser label: `ar`, `fr`, `en`, or `auto`. `auto` denotes multilingual OCR mode and does not claim that a single language was identified. |
 | `extractor` | string | `"text_layer"` or `"ocr"`. |
 | `ocr` | boolean | `true` exactly when `extractor` is `"ocr"`; otherwise `false`. |
 | `ocr_confidence` | number or `null` | Optional confidence value. Current code returns `null` for text-layer and Tesseract results. |

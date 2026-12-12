@@ -8,6 +8,7 @@ This document separates tools needed to develop/build the parser from components
 |---|---|
 | Rust 2021 toolchain and Cargo | Compile and run the Rust application. |
 | `pdfium-render` 0.8 | Rust PDFium bindings; configured with `pdfium_latest` and `image` features in `Cargo.toml`. |
+| `image` 0.25 with `png` | Encode and decode rendered OCR pages as PNG; the renderer's JPEG feature remains enabled through feature unification. |
 | `serde` with `derive`, and `serde_json` | Serialize page records and read/write cached OCR tuples. |
 | `Cargo.lock` | Records the dependency resolution used by Cargo. |
 
@@ -35,11 +36,12 @@ The required trained data depends on the selected language:
 |---|---|
 | `ar` | `ara` |
 | `fr` | `fra` |
-| unresolved `auto` | `ara+fra` |
+| `en` | `eng` |
+| `auto` | `ara+fra+eng` |
 
-`--tessdata DIR` supplies an explicit trained-data directory to Tesseract. Otherwise the Tesseract installation's configured/default data location is used. OCR also depends on PDFium rendering the page and the image being saved before Tesseract is invoked.
+`--tessdata DIR` supplies an explicit trained-data directory to Tesseract. Otherwise the Tesseract installation's configured/default data location is used. Every model in the selection must be available in that active directory; preflight reports all missing model names (for example, `Tesseract language models not installed: ara, fra, eng`) and does not silently select a subset. OCR also depends on PDFium rendering the page and the image being saved before Tesseract is invoked.
 
-The local `tessdata_best/` snapshot contains `ara.traineddata` and `eng.traineddata`, but not `fra.traineddata`. The parser has no `--lang en` option; English data does not make English an explicitly supported parser language. Like `pdfium/`, `tessdata_best/` is ignored by Git and absent from the tracked repository.
+The local `tessdata_best/` snapshot contains `ara.traineddata` and `eng.traineddata`, but not `fra.traineddata`. The parser supports explicit `--lang en` when `eng.traineddata` is available. The local bundle therefore supports `ar` and `en`, but not `fr` or `auto` (which requires all three models). Like `pdfium/`, `tessdata_best/` is ignored by Git and absent from the tracked repository.
 
 ## Runtime provisioning status
 

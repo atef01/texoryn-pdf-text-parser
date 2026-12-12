@@ -24,7 +24,9 @@ Errors returned by PDFium, page text extraction, OCR, serialization, or file ope
 
 Text-layer extraction reads the page text and trims its outer whitespace. It does not need Tesseract, but still requires PDFium. `--ocr auto` is based only on the trimmed text layer's UTF-8 byte length; it does not assess whether the text is legible or accurate.
 
-With `--lang auto`, the parser counts Arabic-block characters and ASCII/Latin-1-range characters in the text layer. It selects `ar` when Arabic exceeds Latin and has more than three characters, `fr` when the Latin count exceeds three, and otherwise leaves the language unresolved as `auto`. For OCR, unresolved `auto` maps to Tesseract's `ara+fra` language selection. This is a narrow heuristic, not general language detection.
+The parser does not infer a single language from text-layer character counts. Explicit `--lang ar`, `fr`, and `en` select Tesseract's `ara`, `fra`, and `eng` models respectively. `--lang auto` selects `ara+fra+eng` for every OCR page, providing a multilingual mode for Arabic/French/English mixtures rather than claiming that one language has been identified. Its JSONL `language` label remains `auto`; Latin text is not automatically classified as French.
+
+Before the first OCR page, preflight checks that every requested model is listed by Tesseract in the active tessdata directory. Missing model names are reported together. The parser does not download data or fall back to a subset of installed models.
 
 ## Future Texoryn application integration
 
@@ -34,7 +36,7 @@ The adapter is expected to own subprocess timeouts, strict JSONL validation, and
 
 ## Cache and temporary data
 
-The cache stores only OCR results as JSON tuples. Its key is derived from the PDF's 64-bit hash, a settings hash, and the 1-based page number. The settings hash includes the requested language, DPI, and tessdata path string; it does not fingerprint the Tesseract binary or trained-data contents. The hash is not cryptographic. Cache files are not versioned, and malformed cache JSON can fail the run.
+The cache stores only OCR results as JSON tuples. Its key is derived from the PDF's 64-bit hash, a settings hash, and the 1-based page number. The versioned settings hash includes the requested language, selected Tesseract model names, DPI, and tessdata path string, so different language/model selections do not reuse each other's cache entries. It does not fingerprint the Tesseract binary or trained-data contents; replacing models at the same path can still reuse stale OCR output. The hash is not cryptographic, and malformed cache JSON can fail the run. A follow-up should include the managed model-set identity or verified model checksums.
 
 OCR page images are named `page-<number>.png` in the PID-named temporary directory. The directory is cleaned up only on successful completion, and individual cleanup errors are ignored. The default cache is relative to the process working directory; existing stale entries for other keys are not globally pruned.
 

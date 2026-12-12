@@ -14,7 +14,7 @@ The PDF path is the first positional argument. Options follow it. `-h` or `--hel
 |---|---|---|
 | `--out PATH` | Input path with its extension replaced by `.jsonl` | JSONL destination. Its parent directories are created when needed. |
 | `--txt-out PATH` | Not written | Optional plain-text document with page separators. |
-| `--lang ar\|fr\|auto` | `auto` | Language hint/selection used by OCR and placed in each record. Only these values are accepted. `auto` uses the parser's character-count heuristic. |
+| `--lang ar\|fr\|en\|auto` | `auto` | OCR language or multilingual mode, also written to each record. Only these values are accepted. |
 | `--ocr auto\|always\|never` | `auto` | OCR policy. `auto` selects OCR when the trimmed page text layer is fewer than 20 UTF-8 bytes; `always` selects it for every page; `never` always uses the text layer. |
 | `--dpi N` | `300` | OCR render resolution. It must parse as an unsigned integer greater than zero. No upper bound is enforced. |
 | `--tessdata DIR` | Tesseract's configured/default data location | Optional trained-data directory passed to Tesseract. |
@@ -30,10 +30,11 @@ Every option except `--keep-cache` and help requires a following value. Unknown 
 - **`auto`** checks `layer.trim().len()`, where Rust string length is measured in UTF-8 bytes. A value below 20 selects OCR. This is not a count of Unicode characters and is not an OCR confidence or quality check.
 - **`always`** invokes or uses cached OCR for every page.
 - **`never`** bypasses Tesseract and uses the extracted text layer, even if it is empty.
-- `--lang auto` counts characters in the Arabic block and ASCII/Latin-1 ranges. It selects `ar` when Arabic count is greater than the Latin count and greater than three; otherwise it selects `fr` when Latin count is greater than three; otherwise it remains `auto`.
-- Tesseract language mapping is `ar` → `ara`, `fr` → `fra`, and unresolved `auto` → `ara+fra`.
+- Tesseract language mapping is `ar` → `ara`, `fr` → `fra`, `en` → `eng`, and `auto` → `ara+fra+eng`.
+- `auto` always invokes the three-model multilingual selection for OCR pages. It supports mixed Arabic/French/English input but does not identify a single language; the JSONL `language` value remains `auto`.
+- Explicit language values are copied to the JSONL `language` field. Latin-script text is not automatically labeled French.
 
-The program checks Tesseract and required trained data on the first page that needs OCR. Therefore `--ocr auto` may require Tesseract depending on the input pages. Current local assets lack `fra.traineddata`, so French OCR and unresolved `auto` OCR are blocked unless suitable data is supplied separately. See [known limitations](known-limitations.md).
+The program checks Tesseract and every required trained-data model on the first page that needs OCR. Missing model names are reported together (for example, `Tesseract language model not installed: fra` or `Tesseract language models not installed: ara, fra, eng`); there is no fallback to whichever models happen to be installed. Therefore `--ocr auto` may require Tesseract depending on the input pages, and its three models must all be available in the active tessdata directory. The local bundled assets lack `fra.traineddata`, so `fr` and `auto` cannot use that directory until French data is supplied. See [known limitations](known-limitations.md).
 
 ## Exit behavior
 
@@ -50,6 +51,8 @@ Errors are reported to standard error by Rust's `Result`-returning `main`. Page 
 ```bash
 texoryn input.pdf --out output.jsonl
 texoryn input.pdf --lang ar --ocr never --txt-out output.txt
+texoryn input.pdf --lang en --ocr always
+texoryn input.pdf --lang auto --ocr always
 texoryn input.pdf --lang fr --ocr always --dpi 300 \
   --tessdata /opt/tesseract/tessdata --pdfium-dir /opt/pdfium
 ```

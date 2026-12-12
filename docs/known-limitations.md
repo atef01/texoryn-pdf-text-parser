@@ -2,21 +2,21 @@
 
 This document describes current behavior and observed constraints. It does not imply that planned fixes or future application capabilities are available.
 
-## OCR is not fully functional in the current asset snapshot
+## OCR data availability
 
 - The local `tessdata_best/` directory contains `ara.traineddata` and `eng.traineddata`, but no `fra.traineddata`.
-- `--lang fr` requests `fra`, so French OCR cannot pass the current Tesseract language check with these assets.
-- When `--lang auto` does not resolve to Arabic or French before OCR, the parser requests both `ara+fra`. Automatic OCR therefore cannot pass the current language check without both trained data files.
-- The OCR path renders a page, converts it to an image, and saves it with a `.png` filename before invoking Tesseract. A PNG rendering/saving failure with an `UnsupportedError` was previously reported. It was **not reproduced during this documentation work**; the source path confirms that a render/save error aborts the run and provides no fallback.
+- `--lang fr` requires `fra`; `--lang auto` requires all of `ara`, `fra`, and `eng`. Both fail preflight when the active tessdata directory lacks French data.
+- Explicit `--lang en` maps to `eng`; the presence of `eng.traineddata` alone does not satisfy `auto`, which deliberately requires all three models.
+- `auto` is multilingual OCR mode, not single-language detection. The JSONL language label remains `auto`, and Latin text is not automatically labeled French.
+- The PNG encoding feature is enabled and covered by a rendered-image round-trip test. Arabic OCR has been manually verified with available Arabic data; French and multilingual `auto` are not verified with the local bundle.
 - Tesseract and language-data availability are checked only after a page is selected for OCR. `--ocr never` does not require Tesseract, but still requires PDFium.
 
 The local trained-data directory is ignored by Git and is not part of a clean clone. Availability in this local checkout is not a guarantee of shipped OCR assets.
 
-## Heuristic selection and language labels
+## OCR selection and language labels
 
 - `--ocr auto` selects OCR when the trimmed text layer has fewer than 20 UTF-8 bytes. Rust's `String::len()` measures bytes, not Unicode characters. The threshold does not assess text quality, reading order, legibility, or extraction accuracy.
-- Language detection counts characters in a limited Arabic Unicode block and ASCII/Latin-1 ranges. It labels sufficiently large Latin text as French, even though Latin characters alone cannot establish that the text is French.
-- If automatic detection remains unresolved, `auto` is passed to the output and maps to the combined Tesseract language request `ara+fra` for OCR.
+- `--lang auto` requires the Arabic, French, and English models for every OCR page. Multilingual model selection can increase memory use and latency and is not guaranteed to match a language-specific model's accuracy.
 - `ocr_confidence` is currently always `null`; no confidence score is computed.
 
 ## Platform and runtime assets
@@ -27,9 +27,9 @@ The repository does not define or verify a complete cross-platform runtime matri
 
 ## Cache limitations
 
-- The cache key uses a non-cryptographic 64-bit FNV-1a hash of the PDF bytes and a settings string containing requested language, DPI, and tessdata path, plus page number.
-- The key does not fingerprint the Tesseract executable version or trained-data contents. Replacing those at the same path may reuse old OCR text.
-- Cache entries have no schema/version marker. If a matching file can be read but does not deserialize as the expected tuple, the run returns an error rather than recomputing that page.
+- The cache key uses a non-cryptographic 64-bit FNV-1a hash of the PDF bytes and a versioned settings string containing requested language, selected Tesseract model names, DPI, and tessdata path, plus page number.
+- The key does not fingerprint the Tesseract executable version or trained-data contents. Replacing those at the same path may reuse old OCR text. A future managed runtime should provide a verified model-set identity or checksums and include them in the key; filename presence is not integrity verification.
+- If a matching cache file can be read but does not deserialize as the expected tuple, the run returns an error rather than recomputing that page.
 - The cache is page-level OCR output, stored as JSON under the configured directory. The default `.texoryn-cache` is relative to the working directory.
 - By default, the parser attempts to delete matching cache files after successful output. `--keep-cache` preserves them. Cleanup errors are ignored, and stale cache entries for other keys are not globally removed.
 - There is no cache locking or coordination between concurrent processes.
