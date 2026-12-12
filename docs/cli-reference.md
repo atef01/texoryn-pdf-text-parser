@@ -25,6 +25,8 @@ The PDF path is the first positional argument. Options follow it. `-h` or `--hel
 
 Every option except `--keep-cache` and help requires a following value. Unknown options, missing values, invalid language or OCR policy, invalid DPI, and a missing/non-file PDF produce an error.
 
+Before processing, the parser resolves the input and output destinations and rejects JSONL or text output that aliases the input PDF, or JSONL and text outputs that alias each other. Relative paths, `.`/`..`, symbolic links, and existing-file identities are checked where the platform exposes them. Existing independent output files are not rejected; JSONL is published by rename and plain-text output is written directly. Replacement behavior for an existing JSONL destination follows the host platform's `rename` semantics.
+
 ## OCR mode details
 
 - **`auto`** checks `layer.trim().len()`, where Rust string length is measured in UTF-8 bytes. A value below 20 selects OCR. This is not a count of Unicode characters and is not an OCR confidence or quality check.

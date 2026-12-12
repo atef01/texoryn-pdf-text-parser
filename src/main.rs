@@ -8,10 +8,15 @@ use pdfium_render::prelude::*;
 use serde::Serialize;
 use std::env;
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::fs::OpenOptions;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static OUTPUT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OcrMode {
@@ -101,6 +106,227 @@ Options:\n\
   -h, --help              show this help"
 }
 
+fn append_missing_components(mut base: PathBuf, components: &[OsString]) -> io::Result<PathBuf> {
+    for component in components.iter().rev() {
+        if component == OsStr::new(".") {
+            continue;
+        }
+        if component == OsStr::new("..") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot resolve a parent component below a nonexistent path",
+            ));
+        }
+        base.push(component);
+    }
+    Ok(base)
+}
+
+fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    resolve_absolute_destination(&absolute, 0)
+}
+
+fn resolve_absolute_destination(path: &Path, symlink_depth: u8) -> io::Result<PathBuf> {
+    let mut candidate = path.to_path_buf();
+    let mut missing_components = Vec::new();
+
+    loop {
+        match fs::canonicalize(&candidate) {
+            Ok(canonical) => {
+                return append_missing_components(canonical, &missing_components);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        if symlink_depth >= 40 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "too many symbolic links in output path",
+                            ));
+                        }
+                        let target = fs::read_link(&candidate)?;
+                        let target = if target.is_absolute() {
+                            target
+                        } else {
+                            candidate
+                                .parent()
+                                .unwrap_or_else(|| Path::new("/"))
+                                .join(target)
+                        };
+                        let resolved_target =
+                            resolve_absolute_destination(&target, symlink_depth + 1)?;
+                        return append_missing_components(resolved_target, &missing_components);
+                    }
+                    Ok(_) => {}
+                    Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => {}
+                    Err(metadata_error) => return Err(metadata_error),
+                }
+
+                let name = candidate.file_name().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "output path has no resolvable filename",
+                    )
+                })?;
+                missing_components.push(name.to_os_string());
+                candidate = candidate
+                    .parent()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "output path has no existing ancestor",
+                        )
+                    })?
+                    .to_path_buf();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn metadata_if_exists(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(windows)]
+fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    matches!(
+        (
+            left.volume_serial_number(),
+            left.file_index(),
+            right.volume_serial_number(),
+            right.file_index()
+        ),
+        (Some(left_volume), Some(left_index), Some(right_volume), Some(right_index))
+            if left_volume == right_volume && left_index == right_index
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file_identity(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    false
+}
+
+fn paths_alias(
+    left: &Path,
+    left_resolved: &Path,
+    right: &Path,
+    right_resolved: &Path,
+) -> io::Result<bool> {
+    if left_resolved == right_resolved {
+        return Ok(true);
+    }
+    match (metadata_if_exists(left)?, metadata_if_exists(right)?) {
+        (Some(left_metadata), Some(right_metadata)) => {
+            Ok(same_file_identity(&left_metadata, &right_metadata))
+        }
+        _ => Ok(false),
+    }
+}
+
+fn validate_output_paths(
+    pdf: &Path,
+    out: &Path,
+    txt_out: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let pdf_resolved = resolve_destination(pdf)?;
+    let out_resolved = resolve_destination(out)
+        .map_err(|error| format!("could not resolve --out path {}: {error}", out.display()))?;
+    if paths_alias(pdf, &pdf_resolved, out, &out_resolved)? {
+        return Err("--out must not overwrite the input PDF.".into());
+    }
+
+    if let Some(txt_out) = txt_out {
+        let txt_resolved = resolve_destination(txt_out).map_err(|error| {
+            format!(
+                "could not resolve --txt-out path {}: {error}",
+                txt_out.display()
+            )
+        })?;
+        if paths_alias(pdf, &pdf_resolved, txt_out, &txt_resolved)? {
+            return Err("--txt-out must not overwrite the input PDF.".into());
+        }
+        if paths_alias(out, &out_resolved, txt_out, &txt_resolved)? {
+            return Err("--out and --txt-out must refer to different files.".into());
+        }
+    }
+    Ok(())
+}
+
+struct OutputStaging {
+    path: PathBuf,
+    file: Option<fs::File>,
+    committed: bool,
+}
+
+impl OutputStaging {
+    fn create(output: &Path) -> io::Result<Self> {
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let output_name = output.file_name().unwrap_or_else(|| OsStr::new("output"));
+
+        for _ in 0..128 {
+            let id = OUTPUT_STAGING_ID.fetch_add(1, Ordering::Relaxed);
+            let mut staging_name = OsString::from(".");
+            staging_name.push(output_name);
+            staging_name.push(format!(".texoryn-{}-{id}.tmp", std::process::id()));
+            let path = parent.join(staging_name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                        committed: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique JSONL staging file",
+        ))
+    }
+
+    fn take_file(&mut self) -> Option<fs::File> {
+        self.file.take()
+    }
+
+    fn commit(mut self, output: &Path) -> io::Result<()> {
+        self.file.take();
+        fs::rename(&self.path, output)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for OutputStaging {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn parse_args() -> Result<Args, Box<dyn Error>> {
     parse_args_from(env::args().skip(1).collect())
 }
@@ -161,6 +387,7 @@ fn parse_args_from(mut values: Vec<String>) -> Result<Args, Box<dyn Error>> {
     if dpi == 0 {
         return Err("--dpi must be greater than zero".into());
     }
+    validate_output_paths(&pdf, &out, txt_out.as_deref())?;
     Ok(Args {
         pdf,
         out,
@@ -376,18 +603,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("page {}/{} ({})", page_number, page_count, extractor);
     }
 
-    if let Some(parent) = args.out.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_out = args.out.with_extension("jsonl.tmp");
-    let file = fs::File::create(&tmp_out)?;
+    let parent = args
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut staging = OutputStaging::create(&args.out)?;
+    let file = staging
+        .take_file()
+        .ok_or("JSONL staging file was already consumed")?;
     let mut writer = BufWriter::new(file);
     for record in &records {
         serde_json::to_writer(&mut writer, record)?;
         writer.write_all(b"\n")?;
     }
     writer.flush()?;
-    fs::rename(&tmp_out, &args.out)?;
+    drop(writer);
+    staging.commit(&args.out)?;
     if let Some(path) = args.txt_out {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -486,6 +719,229 @@ mod tests {
         let pdf_path = dir.join("text-baseline.pdf");
         fs::write(&pdf_path, text_pdf())?;
         Ok(pdf_path)
+    }
+
+    #[cfg(unix)]
+    fn relative_path_from_cwd(target: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        use std::path::Component;
+
+        let cwd = fs::canonicalize(env::current_dir()?)?;
+        let target = fs::canonicalize(target)?;
+        let cwd_components = cwd.components().collect::<Vec<_>>();
+        let target_components = target.components().collect::<Vec<_>>();
+        let common = cwd_components
+            .iter()
+            .zip(&target_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+
+        let mut relative = PathBuf::new();
+        for component in cwd_components.iter().skip(common) {
+            if matches!(component, Component::Normal(_)) {
+                relative.push("..");
+            }
+        }
+        for component in target_components.iter().skip(common) {
+            relative.push(component.as_os_str());
+        }
+        Ok(relative)
+    }
+
+    fn assert_validation_error(result: Result<(), Box<dyn Error>>, expected: &str) {
+        let error = result.expect_err("validation unexpectedly succeeded");
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn rejects_jsonl_output_equal_to_input() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let result = parse_args_from(vec![
+            pdf.to_string_lossy().to_string(),
+            "--out".to_string(),
+            pdf.to_string_lossy().to_string(),
+        ])
+        .map(|_| ());
+        assert_validation_error(result, "--out must not overwrite the input PDF.");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_text_output_equal_to_input() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let result = parse_args_from(vec![
+            pdf.to_string_lossy().to_string(),
+            "--txt-out".to_string(),
+            pdf.to_string_lossy().to_string(),
+        ])
+        .map(|_| ());
+        assert_validation_error(result, "--txt-out must not overwrite the input PDF.");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_jsonl_and_text_outputs_with_the_same_destination() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let output = dir.path().join("result.jsonl");
+        let text_alias = dir.path().join(".").join("result.jsonl");
+        let result = validate_output_paths(&pdf, &output, Some(&text_alias));
+        assert_validation_error(result, "--out and --txt-out must refer to different files.");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_relative_output_alias_of_input() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let relative = relative_path_from_cwd(&pdf)?;
+        assert!(!relative.is_absolute());
+        let result = validate_output_paths(&pdf, &relative, None);
+        assert_validation_error(result, "--out must not overwrite the input PDF.");
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_dot_and_dotdot_output_aliases() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested)?;
+        let alias = nested.join("..").join("text-baseline.pdf");
+        let result = validate_output_paths(&pdf, &alias, None);
+        assert_validation_error(result, "--out must not overwrite the input PDF.");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_existing_output_symlink_to_input() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let link = dir.path().join("input-link.jsonl");
+        symlink(&pdf, &link)?;
+        let result = validate_output_paths(&pdf, &link, None);
+        assert_validation_error(result, "--out must not overwrite the input PDF.");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_hard_link_aliases_to_input() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let hard_link = dir.path().join("input-hard-link.pdf");
+        fs::hard_link(&pdf, &hard_link)?;
+        let result = validate_output_paths(&pdf, &hard_link, None);
+        assert_validation_error(result, "--out must not overwrite the input PDF.");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_output_symlink_and_target_as_same_destination() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let target = dir.path().join("separate-output.txt");
+        fs::write(&target, "existing output")?;
+        let link = dir.path().join("output-link.jsonl");
+        symlink(&target, &link)?;
+        let result = validate_output_paths(&pdf, &link, Some(&target));
+        assert_validation_error(result, "--out and --txt-out must refer to different files.");
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_independent_nonexistent_outputs_without_creating_them() -> Result<(), Box<dyn Error>>
+    {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let output_dir = dir.path().join("outputs");
+        fs::create_dir(&output_dir)?;
+        let jsonl = output_dir.join("result.jsonl");
+        let text = output_dir.join("result.txt");
+
+        validate_output_paths(&pdf, &jsonl, Some(&text))?;
+
+        assert!(!jsonl.exists());
+        assert!(!text.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn allows_existing_independent_output_files_without_touching_them() -> Result<(), Box<dyn Error>>
+    {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let jsonl = dir.path().join("existing.jsonl");
+        let text = dir.path().join("existing.txt");
+        fs::write(&jsonl, "existing jsonl")?;
+        fs::write(&text, "existing text")?;
+
+        validate_output_paths(&pdf, &jsonl, Some(&text))?;
+
+        assert_eq!(fs::read_to_string(jsonl)?, "existing jsonl");
+        assert_eq!(fs::read_to_string(text)?, "existing text");
+        Ok(())
+    }
+
+    #[test]
+    fn output_staging_uses_a_new_sibling_without_overwriting_stale_files(
+    ) -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let output = dir.path().join("result.jsonl");
+        let stale_stage = dir.path().join("result.jsonl.tmp");
+        fs::write(&stale_stage, "leave this file alone")?;
+
+        {
+            let staging = OutputStaging::create(&output)?;
+            assert_ne!(staging.path, stale_stage);
+            assert!(staging.path.exists());
+        }
+
+        assert_eq!(fs::read_to_string(stale_stage)?, "leave this file alone");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_staging_replaces_an_existing_destination() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let output = dir.path().join("result.jsonl");
+        fs::write(&output, "old output")?;
+
+        let mut staging = OutputStaging::create(&output)?;
+        let mut file = staging
+            .take_file()
+            .ok_or("JSONL staging file was already consumed")?;
+        file.write_all(b"new output")?;
+        drop(file);
+        staging.commit(&output)?;
+
+        assert_eq!(fs::read_to_string(output)?, "new output");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hard_linked_jsonl_and_text_destinations() -> Result<(), Box<dyn Error>> {
+        let dir = TestDir::new()?;
+        let pdf = write_test_pdf(dir.path())?;
+        let jsonl = dir.path().join("result.jsonl");
+        let text = dir.path().join("result.txt");
+        fs::write(&jsonl, "existing output")?;
+        fs::hard_link(&jsonl, &text)?;
+
+        let result = validate_output_paths(&pdf, &jsonl, Some(&text));
+
+        assert_validation_error(result, "--out and --txt-out must refer to different files.");
+        Ok(())
     }
 
     #[test]
