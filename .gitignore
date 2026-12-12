@@ -1,0 +1,6 @@
+/target/
+/.texoryn-cache/
+*.pdf
+*.jsonl
+*.txt
+.DS_Store
